@@ -7,8 +7,8 @@ jobs:
     name: Run the flake8 linter
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install flake8
@@ -20,8 +20,8 @@ jobs:
     name: Run the isort linter
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install isort
@@ -38,7 +38,7 @@ jobs:
       matrix:
         cell: [prodlike, current, dj6, dj61, floor, core]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the test image
         run: docker compose -f docker-compose.test.yml build ${{ matrix.cell }}
       - name: Run the suite
