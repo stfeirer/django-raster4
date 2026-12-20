@@ -80,6 +80,69 @@ Time-series core (see ``docs/timeseries.rst``):
   statistics the file stores, as before (the layer parses with no tiles).
   Re-parse layers to replace stored placeholders.
 
+Time-series endpoints (see ``docs/timeseries.rst``, "Endpoints"):
+
+* NEW: ``timeseries/tiles/<datavar>/<z>/<x>/<y>.<png|jpg|tif>`` (url name
+  ``timeseries-tiles``): a statistic (``stat=`` mean, median, min, max,
+  sum, std, var) of the series over ``start=``/``end=`` (django-nginx's
+  ``start_date=``/``end_date=`` are accepted as aliases), or the values of
+  one ``date=`` (``stat`` is ignored for one date, as in django-nginx),
+  optionally limited by ``area=`` and ``fc_day=``, rendered with the TMS
+  view's ``colormap``/``legend``/``store``/``entries`` handling (``.tif``:
+  float32 GeoTIFF of the statistic). Layers of one date are averaged per
+  pixel first, ignoring nodata and NaN, as django-nginx does. A request
+  selecting more than ``RASTER_TIMESERIES_MAX_LAYERS_PER_REQUEST`` layers
+  (new setting, default 120) is refused with 400.
+* NEW: ``timeseries/dates/<datavar>`` (``timeseries-dates``): the dates,
+  newest first, and the forecast lead days per date.
+* NEW: ``timeseries/pixel/<datavar>/<x>/<y>`` (``timeseries-pixel``): the
+  series' values at a Web Mercator point (strict JSON, null for nodata and
+  NaN), for ``date=`` or ``start=``/``end=`` (aliases as above, all
+  optional), or one statistic over them with ``stat=``. A request selecting more
+  than ``RASTER_TIMESERIES_MAX_POINT_LAYERS`` layers (new setting, default
+  1000, not yet measured) is refused with 400. The dates and point urls
+  accept an optional trailing slash.
+* NEW: forecasts are known by name, as in django-nginx: with the new
+  setting ``RASTER_TIMESERIES_FORECAST_SUFFIX`` (default ``'fc'``; None or
+  ``''`` turns the rule off), the tile and point endpoints require
+  ``fc_day`` for a ``datavar`` ending in the suffix and refuse it for any
+  other (400). The dates endpoint takes an optional ``fc_day`` for a
+  forecast variable and refuses it for others. (django-raster-timeseries
+  reads the same setting for its filename convention, but defaults it to
+  None.)
+* NEW: ``raster.tiles.lookup.get_raster_pixel_values()``: the band 0 values
+  of many layers at one point in one query (PostGIS ``ST_Value``), with the
+  same per-layer tile choice as ``get_raster_tiles()``; a point within a
+  few float ulps of a tile boundary, which Python and PostGIS can place in
+  different tiles, gets a second query for the neighbouring tiles across
+  the near edges. A point in the outer half of an edge pixel of the world
+  is read at that pixel's centre (PostGIS placed points on the world's east
+  and south edges outside the raster at some zoom levels).
+* NEW: ``RasterView.get_default_colormap()`` and ``get_default_range()``:
+  the TMS view's fallbacks (the layer's legend; its stored min/max for a
+  continuous colormap without ``range``) are now methods a subclass can
+  override. The TMS view's output is unchanged.
+* The tile, point and dates endpoints use only layers whose parse status
+  is FINISHED (as ``series_band_statistics``): a layer still being parsed
+  has only part of its tiles, a failed one none. A layer without a parse
+  status is left out too. The dates endpoint so lists only dates that can
+  be drawn.
+* Dates are strict ``YYYY-MM-DD``: unpadded dates such as ``2026-1-2`` are
+  refused with 400 (django-nginx accepts them).
+* The endpoints answer 404 (JSON) while ``RASTER_TIMESERIES_MODEL`` is unset
+  or empty, 400 (JSON) for a colormap or legend expression requested by
+  the client that the renderer cannot apply (logged as a warning on
+  ``raster.timeseries_views``), and 404 (JSON) for an unknown legend. A
+  renderer error with the default legend or grayscale is a server error
+  (500).
+* Known behaviour of the time-series tiles: a continuous colormap without
+  ``range``, and the grayscale default, get the range the statistic can
+  take (the series' stored min/max, widened for sum and narrowed for
+  std/var), which can look washed out; the empty tile is the TMS view's (a
+  256 px transparent image in the requested format, also for ``.tif`` and
+  whatever ``RASTER_TILESIZE`` is); errors are JSON ``{"error": ...}``,
+  where the older views answer with Django's plain "Bad Request" page.
+
 Existing views (TMS, algebra, pixel, export):
 
 * BEHAVIOUR: with a continuous colormap, pixels exactly at the range's
@@ -90,6 +153,7 @@ Existing views (TMS, algebra, pixel, export):
   tiles go from entirely transparent to entirely drawn (values equal to it
   in the ``to`` colour, all others in ``from``), as tiles with nodata
   already were.
+
 * BEHAVIOUR: a ``colormap`` parameter that is not a JSON object, or whose
   colours or ``range`` cannot be read (or whose range is not finite), and
   an ``enhance_*`` factor that is not a finite number, are answered with

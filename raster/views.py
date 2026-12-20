@@ -76,12 +76,8 @@ class RasterView(View):
                         raise Http404('No legend with this title.')
                 colormap = legend.colormap
 
-        elif 'layer' in self.kwargs:
-            # Get legend for the input layer.
-            legend = Legend.objects.filter(rasterlayer=self.kwargs.get('layer')).first()
-
-            if legend and hasattr(legend, 'colormap'):
-                colormap = legend.colormap
+        else:
+            colormap = self.get_default_colormap()
 
         if not colormap:
             # Use a continous grayscale color scheme.
@@ -94,9 +90,9 @@ class RasterView(View):
             # Add layer level value range to continuous colormaps if it was
             # not provided manually.
             if 'continuous' in colormap and 'range' not in colormap:
-                meta = RasterLayerBandMetadata.objects.filter(rasterlayer_id=self.kwargs.get('layer')).first()
-                if meta:
-                    colormap['range'] = (meta.min, meta.max)
+                value_range = self.get_default_range()
+                if value_range:
+                    colormap['range'] = value_range
 
             # Filter by custom entries if requested
             if colormap and 'entries' in self.request.GET:
@@ -127,6 +123,29 @@ class RasterView(View):
         if 'range' in colormap and not all(math.isfinite(value) for value in colormap['range']):
             raise RasterException('The colormap range must be two finite numbers.')
         return colormap
+
+    def get_default_colormap(self):
+        """
+        Colormap used when the request names neither a colormap nor a legend:
+        the legend of the layer in the url, if it has one.
+        """
+        if 'layer' not in self.kwargs:
+            return None
+        # Get legend for the input layer.
+        legend = Legend.objects.filter(rasterlayer=self.kwargs.get('layer')).first()
+        if legend and hasattr(legend, 'colormap'):
+            return legend.colormap
+        return None
+
+    def get_default_range(self):
+        """
+        Value range (min, max) for a continuous colormap without a ``range``:
+        the stored statistics of the layer in the url, or None.
+        """
+        meta = RasterLayerBandMetadata.objects.filter(rasterlayer_id=self.kwargs.get('layer')).first()
+        if meta:
+            return (meta.min, meta.max)
+        return None
 
     def get_format(self):
         """

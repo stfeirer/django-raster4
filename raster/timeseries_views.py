@@ -1,0 +1,607 @@
+"""
+Basic time-series endpoints: tiles of a statistic over a date range, the
+dates of a series, and the values of a series at a point.
+
+These read the series through ``raster.timeseries`` (the model named in
+``RASTER_TIMESERIES_MODEL``) and the tiles through
+``raster.tiles.lookup``. Classification breaks, legends beyond the colormap
+handling of the TMS view, export, analysis and caching are not part of
+django-raster; see ``docs/timeseries.rst``.
+
+Rules shared by the endpoints (they follow django-nginx's live views, which
+these replace for projects that only need the basics):
+
+* Several layers on one date (e.g. areas that overlap) are first averaged
+  per pixel, ignoring NaN and nodata, so a pixel covered by one of them gets
+  that layer's value.
+* The statistic is then taken over the dates, ignoring NaN and nodata.
+  ``std`` and ``var`` are the population versions (ddof=0), ``sum`` is NaN
+  (transparent / null) where no date has a value. A request for one date
+  (``date=``, or ``start`` equal to ``end``) ignores ``stat`` and shows that
+  date's values.
+* Forecasts are known by name, as in django-nginx: a ``datavar`` ending in
+  ``RASTER_TIMESERIES_FORECAST_SUFFIX`` (default ``'fc'``) needs ``fc_day``,
+  so the lead days of one run are never averaged together, and ``fc_day``
+  on any other ``datavar`` is refused (400 both).
+"""
+import datetime
+import logging
+import math
+import os
+import re
+import uuid
+
+import numpy
+from PIL import Image
+from pyparsing import ParseBaseException
+
+from django.conf import settings
+from django.contrib.gis.gdal import GDALRaster
+from django.contrib.gis.gdal.raster.const import VSI_MEM_FILESYSTEM_BASE_PATH
+from django.core.exceptions import ImproperlyConfigured
+from django.http import Http404, HttpResponse, JsonResponse
+from django.views.generic import View
+from raster.const import IMG_FORMATS
+from raster.exceptions import RasterAlgebraException, RasterException
+from raster.models import Legend, RasterLayerParseStatus
+from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESIZE
+from raster.tiles.lookup import MAX_LOOKUP_ZOOM, _warp_to_tile, get_raster_pixel_values, get_raster_tiles
+from raster.timeseries import _has_field, get_timeseries_model, series_band_statistics, timeseries_layers
+from raster.utils import band_data_to_image
+from raster.views import RasterView
+
+logger = logging.getLogger(__name__)
+
+MAX_LAYERS_SETTING = 'RASTER_TIMESERIES_MAX_LAYERS_PER_REQUEST'
+# django-nginx's limit (tile_fastpath.MAX_LAYERS_PER_REQUEST).
+DEFAULT_MAX_LAYERS_PER_REQUEST = 120
+
+MAX_POINT_LAYERS_SETTING = 'RASTER_TIMESERIES_MAX_POINT_LAYERS'
+# Provisional: not measured. The point endpoint reads one pixel per layer in
+# the database, which still reads each layer's tile from disk.
+DEFAULT_MAX_POINT_LAYERS = 1000
+
+FORECAST_SUFFIX_SETTING = 'RASTER_TIMESERIES_FORECAST_SUFFIX'
+# django-nginx's FORECAST_SUFFIX (RasterApp/forecast.py). The
+# django-raster-timeseries package reads the same setting name for its
+# filename convention, but defaults it to None there.
+DEFAULT_FORECAST_SUFFIX = 'fc'
+
+STATISTICS = ('mean', 'median', 'min', 'max', 'sum', 'std', 'var')
+DEFAULT_STATISTIC = 'mean'
+
+# fc_day is a PositiveSmallIntegerField in TimeSeriesRasterLayerMixin.
+MAX_FC_DAY = 32767
+
+_DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
+_FC_DAY = re.compile(r'[0-9]{1,5}')
+
+GDAL_FLOAT32 = 6
+
+
+class TimeSeriesParameterError(Exception):
+    """A query parameter of a time-series request is invalid (answered with 400)."""
+
+
+def _positive_int_setting(name, default):
+    value = getattr(settings, name, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ImproperlyConfigured('{} must be a positive integer, got {!r}.'.format(name, value))
+    return value
+
+
+def max_layers_per_request():
+    """The ``RASTER_TIMESERIES_MAX_LAYERS_PER_REQUEST`` setting (default 120)."""
+    return _positive_int_setting(MAX_LAYERS_SETTING, DEFAULT_MAX_LAYERS_PER_REQUEST)
+
+
+def max_point_layers():
+    """The ``RASTER_TIMESERIES_MAX_POINT_LAYERS`` setting (default 1000)."""
+    return _positive_int_setting(MAX_POINT_LAYERS_SETTING, DEFAULT_MAX_POINT_LAYERS)
+
+
+def forecast_suffix():
+    """
+    The ``RASTER_TIMESERIES_FORECAST_SUFFIX`` setting (default ``'fc'``), or
+    None when it is set to None or '' (no variable is a forecast by name).
+    """
+    value = getattr(settings, FORECAST_SUFFIX_SETTING, DEFAULT_FORECAST_SUFFIX)
+    if not value:
+        return None
+    if not isinstance(value, str):
+        raise ImproperlyConfigured('{} must be a string, None or empty, got {!r}.'.format(
+            FORECAST_SUFFIX_SETTING, value))
+    return value
+
+
+def is_forecast_datavar(datavar):
+    """True if ``datavar`` names a forecast by the forecast suffix."""
+    suffix = forecast_suffix()
+    return bool(suffix and datavar and datavar.endswith(suffix))
+
+
+def _check_fc_day(datavar, fc_day, *, required):
+    """
+    django-nginx's rule (RasterApp/forecast.fc_day_param), with its wording:
+    a forecast variable needs ``fc_day`` (when ``required``), any other
+    variable must not have one. Off when the suffix setting is None or ''.
+    """
+    suffix = forecast_suffix()
+    if suffix is None:
+        return
+    if datavar.endswith(suffix):
+        if fc_day is None and required:
+            raise TimeSeriesParameterError("'fc_day' is required for forecast variable '{}'.".format(datavar))
+    elif fc_day is not None:
+        raise TimeSeriesParameterError(
+            "'fc_day' only applies to forecast variables (names ending in '{}').".format(suffix))
+
+
+# Statistics over the first axis (dates), skipping NaN; mean, sum, std and var
+# accumulate in float64 (float32 lost ~1.6% on std with a 1e6 offset). They
+# only see pixels with at least one value: time_statistic leaves all-NaN
+# pixels out, so numpy has no all-NaN slice to warn about.
+_REDUCERS = {
+    'mean': lambda stack, axis=0: numpy.nanmean(stack, axis=axis, dtype=numpy.float64),
+    'median': numpy.nanmedian,
+    'min': numpy.nanmin,
+    'max': numpy.nanmax,
+    'sum': lambda stack, axis=0: numpy.nansum(stack, axis=axis, dtype=numpy.float64),
+    'std': lambda stack, axis=0: numpy.nanstd(stack, axis=axis, dtype=numpy.float64),
+    'var': lambda stack, axis=0: numpy.nanvar(stack, axis=axis, dtype=numpy.float64),
+}
+
+
+def time_statistic(stack, statistic):
+    """
+    ``statistic`` of ``stack`` over its first axis, ignoring NaN; NaN (sum
+    included) where a pixel has no value at all. A 1-d ``stack`` must hold
+    at least one value.
+    """
+    reducer = _REDUCERS[statistic]
+    # inf and -inf on one pixel give NaN with an "invalid value" warning;
+    # numpy.errstate is per thread, unlike warnings.catch_warnings.
+    with numpy.errstate(invalid='ignore', over='ignore'):
+        if numpy.ndim(stack) < 2:
+            return reducer(stack, axis=0)
+        has_value = ~numpy.isnan(stack).all(axis=0)
+        if has_value.all():
+            # No empty pixel: reduce the stack as it is, without a copy.
+            return numpy.asarray(reducer(stack, axis=0), dtype=numpy.float64)
+        result = numpy.full(stack.shape[1:], numpy.nan, dtype=numpy.float64)
+        if has_value.any():
+            result[has_value] = reducer(stack[:, has_value], axis=0)
+        return result
+
+
+def statistic_value_range(statistic, low, high, dates):
+    """
+    The range the statistic of values in [low, high] over up to ``dates``
+    dates can take; the default range of a continuous colormap.
+    """
+    if statistic == 'sum':
+        return (min(low, dates * low), max(high, dates * high))
+    if statistic in ('std', 'var'):
+        # The population std of values in [low, high] is at most half the range.
+        half = (high - low) / 2.0
+        return (0.0, half if statistic == 'std' else half * half)
+    return (low, high)
+
+
+def _bad_request(message):
+    return JsonResponse({'error': str(message)}, status=400)
+
+
+def _not_found(message):
+    return JsonResponse({'error': str(message) or 'Not found.'}, status=404)
+
+
+def _timeseries_model():
+    """
+    get_timeseries_model(); Http404 while ``RASTER_TIMESERIES_MODEL`` is
+    unset or empty, so a project that does not use the time-series endpoints
+    answers them with 404 rather than 500.
+    """
+    if not getattr(settings, 'RASTER_TIMESERIES_MODEL', None):
+        raise Http404('Time-series endpoints are not configured.')
+    return get_timeseries_model()
+
+
+def _param(request, name):
+    """A query parameter, stripped; None when absent or empty."""
+    value = request.GET.get(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _parse_date(name, value):
+    if value is None:
+        return None
+    if not _DATE.fullmatch(value):
+        raise TimeSeriesParameterError("'{}' must be a date as YYYY-MM-DD.".format(name))
+    try:
+        return datetime.date(int(value[:4]), int(value[5:7]), int(value[8:]))
+    except ValueError:
+        raise TimeSeriesParameterError("'{}' is not a valid date.".format(name)) from None
+
+
+def _bound(request, name, alias):
+    """
+    (date, spelling used) of a date bound given as ``name`` or its alias
+    (django-nginx's ``start_date`` / ``end_date``); giving both spellings is
+    an error.
+    """
+    value, aliased = _param(request, name), _param(request, alias)
+    if value is not None and aliased is not None:
+        raise TimeSeriesParameterError("Pass either '{}' or '{}', not both.".format(name, alias))
+    if aliased is not None:
+        return _parse_date(alias, aliased), alias
+    return _parse_date(name, value), name
+
+
+def _date_range(request, *, required):
+    """
+    (start, end) from ``date``, or from ``start`` and ``end`` (inclusive;
+    ``start_date`` and ``end_date`` are aliases). With ``required`` a date or
+    both bounds must be given; otherwise either bound may be left open (None).
+    """
+    date = _parse_date('date', _param(request, 'date'))
+    start, start_name = _bound(request, 'start', 'start_date')
+    end, end_name = _bound(request, 'end', 'end_date')
+    if date is not None:
+        if start is not None or end is not None:
+            raise TimeSeriesParameterError("Pass either 'date' or 'start' and 'end', not both.")
+        return date, date
+    if required and (start is None or end is None):
+        raise TimeSeriesParameterError("Pass 'date', or both 'start' and 'end'.")
+    if start is not None and end is not None and start > end:
+        raise TimeSeriesParameterError("'{}' must not be after '{}'.".format(start_name, end_name))
+    return start, end
+
+
+def _statistic(request, *, default):
+    value = _param(request, 'stat')
+    if value is None:
+        return default
+    value = value.lower()
+    if value not in STATISTICS:
+        raise TimeSeriesParameterError("'stat' must be one of {}.".format(', '.join(STATISTICS)))
+    return value
+
+
+def _fc_day(request):
+    value = _param(request, 'fc_day')
+    if value is None:
+        return None
+    if not _FC_DAY.fullmatch(value) or int(value) > MAX_FC_DAY:
+        raise TimeSeriesParameterError("'fc_day' must be an integer from 0 to {}.".format(MAX_FC_DAY))
+    return int(value)
+
+
+def _series_rows(model, datavar, start, end, area, fc_day, fields, *, cap, setting, kind):
+    """
+    ``values_list(*fields)`` of the series' layers whose parse FINISHED (as
+    raster.timeseries.series_band_statistics; a layer still being parsed has
+    only part of its tiles), in series order (date, fc_day, id).
+
+    At most ``cap + 1`` rows are read; more than ``cap`` raises
+    TimeSeriesParameterError naming the ``setting``. Invalid lookups (NUL
+    characters, ``area`` or ``fc_day`` on a model without that field) raise
+    TimeSeriesParameterError too.
+    """
+    try:
+        layers = timeseries_layers(datavar, start, end, area=area, fc_day=fc_day, model=model)
+    except ValueError as exc:
+        raise TimeSeriesParameterError(str(exc)) from None
+    layers = layers.filter(parsestatus__status=RasterLayerParseStatus.FINISHED)
+    rows = list(layers.values_list(*fields)[:cap + 1])
+    if len(rows) > cap:
+        raise TimeSeriesParameterError(
+            'The request selects more than {0} layers; at most {0} are allowed per {1} request '
+            '({2}). Request a shorter date range.'.format(cap, kind, setting))
+    return rows
+
+
+def _finite_or_none(value):
+    if value is None:
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def _band_as_float32(band):
+    """Band data as float32, NaN where the band holds its nodata value."""
+    data = band.data()
+    result = data.astype(numpy.float32)
+    nodata = band.nodata_value
+    if nodata is not None and not math.isnan(nodata):
+        # Compared in the band's own type, as the tile views mask nodata.
+        result[data == nodata] = numpy.nan
+    return result
+
+
+class TimeSeriesTileView(RasterView):
+    """
+    ``timeseries/tiles/<datavar>/<z>/<x>/<y>.<png|jpg|tif>``: a statistic of
+    the series over a date range, rendered like the TMS view's tiles.
+
+    Query parameters: ``date`` or ``start`` and ``end`` (aliases
+    ``start_date``, ``end_date``); ``stat`` (default mean; ignored for one
+    date); ``area``; ``fc_day``; the TMS view's ``colormap``, ``legend``,
+    ``store`` and ``entries``, and the image enhancements.
+    """
+
+    def get(self, request, datavar, z, x, y, frmt):
+        try:
+            return self.render(datavar, z, x, y)
+        except (TimeSeriesParameterError, RasterException, RasterAlgebraException) as exc:
+            return _bad_request(exc)
+        except Http404 as exc:
+            return _not_found(exc)
+
+    def render(self, datavar, z, x, y):
+        if max(len(z), len(x), len(y)) > 12:
+            raise TimeSeriesParameterError('Tile indexes are too large.')
+        z, x, y = int(z), int(x), int(y)
+        if z > MAX_LOOKUP_ZOOM:
+            raise TimeSeriesParameterError('Zoom levels above {} are not supported.'.format(MAX_LOOKUP_ZOOM))
+        if x >= 2 ** z or y >= 2 ** z:
+            raise TimeSeriesParameterError('Tile indexes x and y must be below 2 ** z.')
+        self.start, self.end = _date_range(self.request, required=True)
+        self.statistic = _statistic(self.request, default=DEFAULT_STATISTIC)
+        if self.start == self.end:
+            # One date: stat is ignored (django-nginx); the mean over one
+            # date is that date's values.
+            self.statistic = 'mean'
+        self.datavar = datavar
+        self.area = _param(self.request, 'area')
+        self.fc_day = _fc_day(self.request)
+        _check_fc_day(datavar, self.fc_day, required=True)
+
+        model = _timeseries_model()
+        rows = _series_rows(model, datavar, self.start, self.end, self.area, self.fc_day, ['pk', 'date', 'legend'],
+                            cap=max_layers_per_request(), setting=MAX_LAYERS_SETTING, kind='tile')
+        self.rows = rows
+        if not rows:
+            return self.empty_tile()
+
+        tiles = get_raster_tiles([row[0] for row in rows], z, x, y)
+        tilesize = int(getattr(settings, 'RASTER_TILESIZE', WEB_MERCATOR_TILESIZE))
+        arrays_by_date = {}
+        reference = None
+        for row in rows:
+            # pop: each decoded tile is freed once its band is read.
+            rast = tiles.pop(row[0], None)
+            if rast is None:
+                continue
+            if (rast.width, rast.height) != (tilesize, tilesize):
+                # A layer parsed with another RASTER_TILESIZE.
+                rast = _warp_to_tile(rast, z, x, y)
+            if reference is None:
+                reference = rast
+            arrays_by_date.setdefault(row[1], []).append(_band_as_float32(rast.bands[0]))
+        if not arrays_by_date:
+            return self.empty_tile()
+
+        shape = (len(arrays_by_date), reference.height, reference.width)
+        stack = numpy.empty(shape, dtype=numpy.float32)
+        for index, arrays in enumerate(arrays_by_date.values()):
+            stack[index] = arrays[0] if len(arrays) == 1 else time_statistic(numpy.stack(arrays), 'mean')
+        result = time_statistic(stack, self.statistic).astype(numpy.float32, copy=False)
+        valid = numpy.isfinite(result)
+        result[~valid] = numpy.nan
+        if not valid.any():
+            return self.empty_tile()
+
+        if self.kwargs.get('frmt') == 'tif':
+            return self.tif_response(result, reference)
+
+        data = numpy.ma.masked_array(numpy.where(valid, result, 0), mask=~valid)
+        colormap = self.get_colormap()
+        try:
+            img, stats = band_data_to_image(data, colormap)
+        except (ArithmeticError, IndexError, KeyError, TypeError, ValueError, RecursionError, ParseBaseException):
+            if 'colormap' not in self.request.GET and 'legend' not in self.request.GET:
+                raise  # the default legend or grayscale failed: a server error (500, logged)
+            logger.warning('A requested colormap could not be applied to a time-series tile.', exc_info=True)
+            raise RasterException('The colormap cannot be applied to this tile.') from None
+        return self.write_img_to_response(img, stats)
+
+    def get_colormap(self, layer=None):
+        """
+        RasterView.get_colormap; the grayscale fallback (no colormap, no
+        legend) also gets the statistic's default range, so neighbouring
+        tiles share one stretch instead of each using its own min and max.
+        """
+        colormap = super().get_colormap(layer)
+        if 'continuous' in colormap and 'range' not in colormap:
+            value_range = self.get_default_range()
+            if value_range:
+                colormap['range'] = value_range
+        return colormap
+
+    def empty_tile(self):
+        """The TMS view's answer for a tile without data: a transparent image."""
+        img = Image.new("RGBA", (WEB_MERCATOR_TILESIZE, WEB_MERCATOR_TILESIZE), (0, 0, 0, 0))
+        return self.write_img_to_response(img, {})
+
+    def tif_response(self, result, reference):
+        """The statistic as a georeferenced float32 GeoTIFF, NaN as nodata."""
+        vsi_path = os.path.join(VSI_MEM_FILESYSTEM_BASE_PATH, str(uuid.uuid4()))
+        rast = GDALRaster({
+            'name': vsi_path,
+            'driver': 'tif',
+            'srid': WEB_MERCATOR_SRID,
+            'datatype': GDAL_FLOAT32,
+            'width': reference.width,
+            'height': reference.height,
+            'origin': reference.origin,
+            'scale': reference.scale,
+            'skew': reference.skew,
+            'bands': [{'data': result, 'nodata_value': float('nan')}],
+            'papsz_options': {'compress': 'deflate'},
+        })
+        return HttpResponse(rast.vsi_buffer, IMG_FORMATS['tif'][1])
+
+    def get_default_colormap(self):
+        """The legend of the series' first layer (in date order), if it has one."""
+        legend_id = self.rows[0][2]
+        if legend_id is None:
+            return None
+        legend = Legend.objects.filter(id=legend_id).first()
+        if legend is None or not legend.json:
+            return None
+        return legend.colormap
+
+    def get_default_range(self):
+        """
+        The range the statistic can take, from the stored min and max of the
+        selected layers' band 0 (raster.timeseries.series_band_statistics);
+        None when they have none, and band_data_to_image then uses the
+        tile's own range. Computed once per request: RasterView.get_colormap
+        and the grayscale fallback in get_colormap may both ask for it.
+        """
+        if not hasattr(self, '_default_range'):
+            stats = series_band_statistics(self.datavar, self.start, self.end, area=self.area, fc_day=self.fc_day)
+            if stats.min is None or stats.max is None:
+                self._default_range = None
+            else:
+                dates = len({row[1] for row in self.rows})
+                self._default_range = statistic_value_range(
+                    self.statistic, float(stats.min), float(stats.max), dates)
+        return self._default_range
+
+
+class TimeSeriesDatesView(View):
+    """
+    ``timeseries/dates/<datavar>/``: the dates of a series, newest first, as
+    ``{"dates": [...]}``, plus ``"fc_days": {date: [lead days]}`` when the
+    series has forecast layers. Only layers whose parse FINISHED count, as
+    in the tile and point views, so every listed date can be drawn. Query
+    parameters: ``area``, ``fc_day`` (optional for a forecast variable,
+    refused for any other, as in django-nginx's get-dates).
+    """
+
+    def get(self, request, datavar):
+        try:
+            area = _param(request, 'area')
+            fc_day = _fc_day(request)
+            _check_fc_day(datavar, fc_day, required=False)
+            model = _timeseries_model()
+            try:
+                layers = timeseries_layers(datavar, area=area, model=model)
+                # fc_day through timeseries_layers: it refuses fc_day on a
+                # model without that field (400).
+                selected = timeseries_layers(datavar, area=area, fc_day=fc_day, model=model)
+            except ValueError as exc:
+                raise TimeSeriesParameterError(str(exc)) from None
+        except TimeSeriesParameterError as exc:
+            return _bad_request(exc)
+        except Http404 as exc:
+            return _not_found(exc)
+
+        finished = {'parsestatus__status': RasterLayerParseStatus.FINISHED}
+        layers, selected = layers.filter(**finished), selected.filter(**finished)
+        dates = selected.order_by('-date').values_list('date', flat=True).distinct()
+        fc_days = {}
+        if _has_field(model, 'fc_day'):
+            pairs = layers.filter(fc_day__isnull=False).order_by('-date', 'fc_day').values_list('date', 'fc_day')
+            for date, day in pairs.distinct():
+                fc_days.setdefault(date, []).append(day)
+
+        result = {'dates': [date.isoformat() for date in dates]}
+        if fc_day is not None:
+            fc_days = {date: [fc_day] for date, days in fc_days.items() if fc_day in days}
+        if fc_days:
+            result['fc_days'] = {date.isoformat(): days for date, days in fc_days.items()}
+        return JsonResponse(result)
+
+
+class TimeSeriesPixelView(View):
+    """
+    ``timeseries/pixel/<datavar>/<xcoord>/<ycoord>/``: the series' values at
+    a point, given in Web Mercator (EPSG:3857) like the pixel view's.
+
+    Query parameters: ``date``, or ``start`` and ``end`` (inclusive, both
+    optional; aliases ``start_date``, ``end_date``), ``area``, ``fc_day``,
+    ``stat``. Without ``stat``: a list of ``{"date", "fc_day", "value"}``,
+    one entry per date and lead day, the layers of each averaged ignoring
+    nodata and NaN; ``value`` is null where none of them has one. With
+    ``stat``: ``{"stat", "value", "count"}``, the statistic over the dates'
+    values (``count`` dates had one); for one requested date (``date``, or
+    ``start`` equal to ``end``) the value is that date's.
+    """
+
+    def get(self, request, datavar, xcoord, ycoord):
+        try:
+            return self.series(request, datavar, float(xcoord), float(ycoord))
+        except TimeSeriesParameterError as exc:
+            return _bad_request(exc)
+        except Http404 as exc:
+            return _not_found(exc)
+
+    def series(self, request, datavar, xcoord, ycoord):
+        start, end = _date_range(request, required=False)
+        statistic = _statistic(request, default=None)
+        area = _param(request, 'area')
+        fc_day = _fc_day(request)
+        _check_fc_day(datavar, fc_day, required=True)
+
+        model = _timeseries_model()
+        has_fc_day = _has_field(model, 'fc_day')
+        fields = ['pk', 'date', 'max_zoom', 'metadata__max_zoom'] + (['fc_day'] if has_fc_day else [])
+        rows = [
+            (row[0], row[1], row[4] if has_fc_day else None, row[2], row[3])
+            for row in _series_rows(model, datavar, start, end, area, fc_day, fields,
+                                    cap=max_point_layers(), setting=MAX_POINT_LAYERS_SETTING, kind='point')
+        ]
+
+        # Read the pixel at the highest zoom level any of the layers is tiled
+        # at; get_raster_pixel_values falls back to each layer's own highest
+        # tile covering the point.
+        zooms = [zoom for row in rows for zoom in row[3:] if zoom is not None]
+        tilez = min(max(max(zooms), 0), MAX_LOOKUP_ZOOM) if zooms else MAX_LOOKUP_ZOOM
+        try:
+            values = get_raster_pixel_values([row[0] for row in rows], xcoord, ycoord, tilez)
+        except ValueError as exc:
+            raise TimeSeriesParameterError(str(exc)) from None
+
+        if statistic is None:
+            # One entry per date and lead day (they differ only when the
+            # forecast rule is off and several lead days were selected).
+            series = [
+                {'date': date.isoformat(), 'fc_day': day, 'value': _mean_or_none(group)}
+                for (date, day), group in _group(rows, values, lambda row: (row[1], row[2])).items()
+            ]
+            return JsonResponse(series, safe=False, json_dumps_params={'allow_nan': False})
+
+        # The statistic over the dates, each date's layers averaged first, as
+        # in the tile view. One requested date: stat is ignored and the
+        # value is that date's (django-nginx ignores stat for one date).
+        by_date = [_mean_or_none(group) for group in _group(rows, values, lambda row: row[1]).values()]
+        found = numpy.array([value for value in by_date if value is not None], dtype=numpy.float64)
+        if not found.size:
+            value = None
+        elif start is not None and start == end:
+            value = _finite_or_none(found[0])
+        else:
+            value = _finite_or_none(time_statistic(found, statistic))
+        return JsonResponse({'stat': statistic, 'value': value, 'count': int(found.size)},
+                            json_dumps_params={'allow_nan': False})
+
+
+def _group(rows, values, key):
+    """The pixel values of ``rows`` grouped by ``key(row)``, in row order."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(key(row), []).append(values.get(row[0]))
+    return groups
+
+
+def _mean_or_none(group):
+    """The mean of the values that are not None, or None."""
+    found = [value for value in group if value is not None]
+    # Divide first: summing two values near the float maximum overflows.
+    return _finite_or_none(math.fsum(value / len(found) for value in found)) if found else None

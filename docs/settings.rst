@@ -53,6 +53,36 @@ given ``model=``. See :doc:`timeseries`.
 
     RASTER_TIMESERIES_MODEL = 'myapp.MyRasterLayer'
 
+Layers per time-series tile
+---------------------------
+The most layers one request to the time-series tile endpoint may select;
+more are refused with 400. Every selected layer's tile is read and decoded,
+so this caps the work of one tile request. A positive integer; defaults to
+120. See :doc:`timeseries`.
+::
+
+    RASTER_TIMESERIES_MAX_LAYERS_PER_REQUEST = 120
+
+Layers per time-series point request
+------------------------------------
+The most layers one request to the time-series point endpoint may select;
+more are refused with 400. The default is provisional (not measured). A
+positive integer; defaults to 1000.
+::
+
+    RASTER_TIMESERIES_MAX_POINT_LAYERS = 1000
+
+Forecast variable suffix
+------------------------
+A ``datavar`` ending in this suffix is a forecast: the time-series tile and
+point endpoints require ``fc_day`` for it and refuse ``fc_day`` for any
+other ``datavar``, as django-nginx does. None or ``''`` turns the rule off.
+Defaults to ``'fc'``. (django-raster-timeseries reads the same setting for
+its filename convention, with default None.)
+::
+
+    RASTER_TIMESERIES_FORECAST_SUFFIX = 'fc'
+
 Parse subclasses on save
 ------------------------
 Whether saving an instance of a ``RasterLayer`` subclass (multi-table or
