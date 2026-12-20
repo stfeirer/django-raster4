@@ -283,14 +283,21 @@ class RasterLayerParser(object):
             if not bandmeta:
                 bandmeta = RasterLayerBandMetadata(rasterlayer=self.rasterlayer, band=i)
 
+            # Compute the statistics from the pixels (refresh=True). band.min,
+            # .max, .mean and .std return statistics stored in the file when
+            # it has any, and GeoTIFFs written by ArcGIS Pro (CopyRaster)
+            # store STATISTICS_MEAN = STATISTICS_STDDEV = -9999 meaning "not
+            # computed", next to a real minimum and maximum. Those
+            # placeholders were stored as the band's mean and std; production
+            # had them for 6,355 of 6,368 bands. Files without stored
+            # statistics give the same values as before: GDAL computed them
+            # from the pixels then too.
+            smin, smax, smean, sstd = band.statistics(refresh=True)
             bandmeta.nodata_value = band.nodata_value
-            bandmeta.min = band.min
-            bandmeta.max = band.max
-            # Depending on Django version, the band statistics include std and mean.
-            if hasattr(band, 'std'):
-                bandmeta.std = band.std
-            if hasattr(band, 'mean'):
-                bandmeta.mean = band.mean
+            bandmeta.min = smin
+            bandmeta.max = smax
+            bandmeta.mean = smean
+            bandmeta.std = sstd
             bandmeta.save()
 
         self.log('Finished extracting metadata from raster.')

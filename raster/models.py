@@ -1,10 +1,12 @@
 import json
 import math
+from datetime import timedelta
 from operator import itemgetter
 
 import numpy
 from colorful.fields import RGBColorField
 
+from django.conf import settings
 from django.contrib.gis.db import models
 from django.contrib.gis.gdal import Envelope, OGRGeometry, SpatialReference
 from django.contrib.postgres.fields import ArrayField
@@ -210,30 +212,143 @@ class RasterLayer(models.Model, ValueCountMixin):
         )
 
 
-@receiver(pre_save, sender=RasterLayer)
+class TimeSeriesRasterLayerMixin(models.Model):
+    """
+    Time-series fields for a ``RasterLayer`` subclass.
+
+    Each layer is one time step of a variable over an area::
+
+        class MyLayer(TimeSeriesRasterLayerMixin, RasterLayer):
+            pass
+
+    The mixin is abstract: it creates no table and ``RasterLayer`` itself
+    gets no new fields. Name the concrete model in the
+    ``RASTER_TIMESERIES_MODEL`` setting to use the helpers in
+    ``raster.timeseries``.
+
+    The field definitions (types, max_length, null/blank, help_text) and the
+    index columns are those of django-nginx's ``RasterApp.CustomRasterLayer``
+    (its migrations 0001 and 0004), so that model can be rebased onto this
+    mixin with no migration. ``tests/test_timeseries_model.py`` checks this
+    against those migrations. Do not change a field here without a migration
+    plan for that project.
+
+    The default index has no fixed name (Django derives one from the table,
+    so every subclass gets its own). A subclass that declares its own
+    ``class Meta`` does not inherit it and keeps whatever indexes it lists.
+    """
+    date = models.DateField(
+        help_text="Date associated with the raster layer",
+        null=True,
+        blank=True
+    )
+
+    datavar = models.CharField(
+        max_length=255,
+        null=True,
+        blank=True
+    )
+
+    dataarea = models.CharField(
+        max_length=255,
+        null=True,
+        blank=True
+    )
+
+    # Forecast layers only: days ahead of the issue date stored in `date`.
+    # Null for observed data.
+    fc_day = models.PositiveSmallIntegerField(
+        help_text="Forecast lead day (days after the issue date in 'date'); empty for observed data",
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+        abstract = True
+        indexes = [
+            models.Index(fields=['datavar', 'date', 'fc_day']),
+        ]
+
+    @property
+    def valid_date(self):
+        """Date the data describes: the issue date plus fc_day for forecasts."""
+        if self.date is None or self.fc_day is None:
+            return self.date
+        return self.date + timedelta(days=self.fc_day)
+
+
+# Changing any of these fields invalidates a parsed raster: saving a layer
+# with a new value resets its parse status (and removes its stored
+# reprojected copy), so it is parsed again.
+RESET_ON_FIELDS = (
+    'rasterfile',
+    'nodata',
+    'max_zoom',
+    'srid',
+    'source_url',
+    'build_pyramid',
+    'next_higher',
+)
+
+
+def handles_layer_signals(sender):
+    """
+    True if the RasterLayer receivers below act on saves of ``sender``.
+
+    Always for ``RasterLayer``. For subclasses (multi-table and proxy) too,
+    unless ``RASTER_SUBCLASS_SIGNALS = False``. Before, the receivers were
+    connected with ``sender=RasterLayer``, which Django matches by identity,
+    so saving a subclass instance never parsed it and every project with a
+    subclass connected its own copies of these receivers. Those copies can
+    stay: see the notes in both receivers and in ``raster.tasks.parse``.
+    """
+    if not (isinstance(sender, type) and issubclass(sender, RasterLayer)):
+        return False
+    if sender is RasterLayer:
+        return True
+    return getattr(settings, 'RASTER_SUBCLASS_SIGNALS', True)
+
+
+def _reset_field_value(layer, field):
+    value = getattr(layer, field)
+    return value.name if field == 'rasterfile' else value
+
+
+@receiver(pre_save, dispatch_uid='raster.models.reset_parse_log_if_data_changed')
 def reset_parse_log_if_data_changed(sender, instance, **kwargs):
+    if not handles_layer_signals(sender):
+        return
     try:
         obj = RasterLayer.objects.get(pk=instance.pk)
     except RasterLayer.DoesNotExist:
-        pass
-    else:
-        # If filename or nodata value has changed, clear parse status to
-        # trigger re-parsing. Also remove the reprojected copy of the previous
-        # file if it exists.
-        if (obj.rasterfile.name != instance.rasterfile.name
-                or obj.nodata != instance.nodata
-                or obj.max_zoom != instance.max_zoom
-                or obj.srid != instance.srid
-                or obj.source_url != instance.source_url
-                or obj.build_pyramid != instance.build_pyramid
-                or obj.next_higher != instance.next_higher):
-            if hasattr(instance, 'reprojected'):
-                instance.reprojected.delete()
-            instance.parsestatus.reset()
+        return
+    # If filename or nodata value has changed, clear parse status to
+    # trigger re-parsing. Also remove the reprojected copy of the previous
+    # file if it exists.
+    if any(_reset_field_value(obj, field) != _reset_field_value(instance, field)
+           for field in RESET_ON_FIELDS):
+        # A queryset delete, not instance.reprojected.delete(): when a
+        # project's own copy of this receiver runs for the same save, the
+        # second delete then finds no row instead of raising ValueError on an
+        # instance that was already deleted (its pk set to None). The cached
+        # relation is dropped so a copy running after this one sees no
+        # reprojected copy at all.
+        RasterLayerReprojected.objects.filter(rasterlayer_id=instance.pk).delete()
+        reprojected = RasterLayer.reprojected.related
+        if reprojected.is_cached(instance):
+            reprojected.delete_cached_value(instance)
+        # Resetting twice (here and in a project's copy) is harmless.
+        instance.parsestatus.reset()
 
 
-@receiver(post_save, sender=RasterLayer)
+@receiver(post_save, dispatch_uid='raster.models.parse_raster_layer_if_status_is_unparsed')
 def parse_raster_layer_if_status_is_unparsed(sender, instance, created, **kwargs):
+    # A project's own copy of this receiver, running after this one, finds
+    # the status FINISHED or FAILED after a synchronous parse and does
+    # nothing; after a queued (celery) parse it calls parse() again, which
+    # then sees the queued parse and does not queue a second one.
+    if not handles_layer_signals(sender):
+        return
     from raster.tasks import parse
     RasterLayerMetadata.objects.get_or_create(rasterlayer=instance)
     status, created = RasterLayerParseStatus.objects.get_or_create(rasterlayer=instance)

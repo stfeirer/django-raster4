@@ -42,6 +42,27 @@ by using the setting below. Defaults to 500 tiles.
 
     RASTER_BATCH_STEP_SIZE = 500
 
+Time-series model
+-----------------
+The ``RasterLayer`` subclass the ``raster.timeseries`` helpers use, as
+``"app_label.ModelName"``. It must have ``date`` and ``datavar`` fields
+(``raster.models.TimeSeriesRasterLayerMixin`` provides them). Unset by
+default; the helpers then raise ``ImproperlyConfigured`` unless they are
+given ``model=``. See :doc:`timeseries`.
+::
+
+    RASTER_TIMESERIES_MODEL = 'myapp.MyRasterLayer'
+
+Parse subclasses on save
+------------------------
+Whether saving an instance of a ``RasterLayer`` subclass (multi-table or
+proxy) resets and parses it like a ``RasterLayer``. Defaults to ``True``;
+``False`` restores the behaviour of earlier versions, where only
+``RasterLayer`` itself was handled.
+::
+
+    RASTER_SUBCLASS_SIGNALS = True
+
 S3 Endpoint URL
 ----------------
 Set the S3 compatible endpoint used when retrieving raster tile sources from S3.

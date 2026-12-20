@@ -22,6 +22,7 @@ Contents
     parser
     tms
     algebra
+    timeseries
     settings
     ref/index
 

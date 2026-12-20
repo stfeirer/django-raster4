@@ -1,3 +1,4 @@
+import logging
 import shutil
 import traceback
 
@@ -17,11 +18,17 @@ except ImportError:
     def shared_task(func):
         return func
 
+logger = logging.getLogger(__name__)
+
 CELERY_MISSING_MESSAGE = (
     'RASTER_USE_CELERY is True, but celery is not installed. Install it with '
     '`pip install "django-raster4[celery]"`, or set RASTER_USE_CELERY = False '
     'to parse rasters synchronously.'
 )
+
+# Parse-log lines written when parse() hands the work to celery.
+QUEUED_MESSAGE = 'Parse task queued, waiting for worker availability.'
+QUEUED_SINGLE_TASK_MESSAGE = 'Parse task queued in all-in-one mode, waiting for worker availability.'
 
 
 @shared_task
@@ -95,15 +102,39 @@ def all_in_one(rasterlayer_id, zoom_range):
     send_success_signal(rasterlayer_id)
 
 
-def parse(rasterlayer_id):
+def parse_is_queued(parsestatus):
+    """
+    True if a celery parse of the layer is queued and no worker has started it.
+
+    That is: the status is still UNPARSED and the last line of the parse log
+    is the "queued" line parse() writes. A worker's first step logs another
+    line, and ``RasterLayerParseStatus.reset()`` empties the log.
+    """
+    if parsestatus.status != parsestatus.UNPARSED or not parsestatus.log:
+        return False
+    last_line = parsestatus.log.rsplit('\n', 1)[-1]
+    return last_line.endswith((QUEUED_MESSAGE, QUEUED_SINGLE_TASK_MESSAGE))
+
+
+def parse(rasterlayer_id, force=False):
     """
     Parse raster layer to extract metadata and create tiles.
+
+    With celery (``RASTER_USE_CELERY``), a layer whose parse is already
+    queued and not yet started is not queued a second time unless ``force``
+    is True. This keeps a project that still connects its own copy of the
+    post_save receiver for a RasterLayer subclass (which raster's receiver
+    now handles too) from queueing two parses of one save; two queued parses
+    of a layer would run concurrently and both write its tiles.
     """
     parse_async = getattr(settings, 'RASTER_USE_CELERY', False)
     if parse_async and group is None:
         raise ImproperlyConfigured(CELERY_MISSING_MESSAGE)
 
     parser = RasterLayerParser(rasterlayer_id)
+    if parse_async and not force and parse_is_queued(parser.rasterlayer.parsestatus):
+        logger.info('Raster layer %s: a parse is already queued, not queueing another.', rasterlayer_id)
+        return
     parser.log('Started parsing raster.')
 
     # Create array of all allowed zoom levels
@@ -142,10 +173,10 @@ def parse(rasterlayer_id):
         )
 
         # Apply the parsing chain
-        parser.log('Parse task queued, waiting for worker availability.')
+        parser.log(QUEUED_MESSAGE)
         parsing_task_chain.apply_async()
     elif parse_async and parse_single_task:
-        parser.log('Parse task queued in all-in-one mode, waiting for worker availability.')
+        parser.log(QUEUED_SINGLE_TASK_MESSAGE)
         all_in_one.delay(rasterlayer_id, zoom_range)
     else:
         all_in_one(rasterlayer_id, zoom_range)

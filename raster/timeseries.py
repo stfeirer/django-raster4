@@ -1,0 +1,244 @@
+"""
+Time-series lookups over RasterLayer subclasses (ORM only, no views).
+
+A time series is the set of layers of one variable (``datavar``) over time
+(``date``), optionally limited to an area (``dataarea``) and, for forecasts,
+a lead day (``fc_day``). The fields come from
+``raster.models.TimeSeriesRasterLayerMixin``; the concrete model is named in
+the ``RASTER_TIMESERIES_MODEL`` setting (``"app_label.ModelName"``), or passed
+to each helper as ``model=``.
+
+``fc_day`` arguments: ``None`` (the default) does not filter on the lead day
+-- observed layers have ``fc_day`` NULL, and a forecast variable then returns
+every lead day of every run --; an integer selects that lead day.
+
+Tile access for many layers at once is ``raster.tiles.lookup.get_raster_tiles``.
+"""
+import math
+from dataclasses import dataclass
+
+from django.apps import apps
+from django.conf import settings
+from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
+from django.db.models import Max
+from raster.models import RasterLayer, RasterLayerBandMetadata
+
+SETTING_NAME = 'RASTER_TIMESERIES_MODEL'
+
+# Fields every time-series model needs; 'dataarea' and 'fc_day' are needed
+# only by the helpers' ``area`` and ``fc_day`` arguments.
+REQUIRED_FIELDS = ('date', 'datavar')
+
+
+def _check_model(model, label):
+    if not (isinstance(model, type) and issubclass(model, RasterLayer)):
+        raise ImproperlyConfigured(
+            '{} refers to {!r}, which is not a subclass of raster.RasterLayer.'.format(label, model)
+        )
+    missing = [name for name in REQUIRED_FIELDS if not _has_field(model, name)]
+    if missing:
+        raise ImproperlyConfigured(
+            '{} refers to {}, which has no {} field. Add '
+            'raster.models.TimeSeriesRasterLayerMixin to its bases.'.format(
+                label, model._meta.label, ' or '.join(repr(name) for name in missing))
+        )
+    return model
+
+
+def _has_field(model, name):
+    try:
+        model._meta.get_field(name)
+    except FieldDoesNotExist:
+        return False
+    return True
+
+
+def get_timeseries_model():
+    """
+    The model named in ``RASTER_TIMESERIES_MODEL``.
+
+    Raises ImproperlyConfigured when the setting is missing or empty, is not
+    ``"app_label.ModelName"``, names a model that is not installed, or a model
+    that is not a RasterLayer subclass with ``date`` and ``datavar`` fields.
+    """
+    dotted = getattr(settings, SETTING_NAME, None)
+    if not dotted:
+        raise ImproperlyConfigured(
+            '{0} is not set. Name the time-series layer model in it, e.g. '
+            '{0} = "myapp.MyRasterLayer".'.format(SETTING_NAME)
+        )
+    if not isinstance(dotted, str):
+        raise ImproperlyConfigured(
+            '{} must be a string of the form "app_label.ModelName", got {!r}.'.format(SETTING_NAME, dotted)
+        )
+    try:
+        model = apps.get_model(dotted, require_ready=False)
+    except ValueError:
+        raise ImproperlyConfigured(
+            '{} must be of the form "app_label.ModelName", got {!r}.'.format(SETTING_NAME, dotted)
+        ) from None
+    except LookupError:
+        raise ImproperlyConfigured(
+            '{} refers to model {!r}, which is not installed.'.format(SETTING_NAME, dotted)
+        ) from None
+    return _check_model(model, SETTING_NAME)
+
+
+def _resolve(model):
+    if model is None:
+        return get_timeseries_model()
+    return _check_model(model, 'model')
+
+
+def _filtered(model, datavar, area, fc_day):
+    if not isinstance(datavar, str) or not datavar:
+        raise ValueError('datavar must be a non-empty string.')
+    # PostgreSQL text cannot hold NUL; psycopg refuses it with an error that
+    # would otherwise surface as a 500 when these come from a query string.
+    if '\x00' in datavar:
+        raise ValueError('datavar must not contain NUL characters.')
+    query = {'datavar': datavar}
+    if area is not None:
+        if not isinstance(area, str) or '\x00' in area:
+            raise ValueError('area must be a string without NUL characters, or None.')
+        if not _has_field(model, 'dataarea'):
+            raise ValueError('{} has no dataarea field; area cannot be used.'.format(model._meta.label))
+        query['dataarea'] = area
+    if fc_day is not None:
+        if not _has_field(model, 'fc_day'):
+            raise ValueError('{} has no fc_day field; fc_day cannot be used.'.format(model._meta.label))
+        if isinstance(fc_day, bool) or not isinstance(fc_day, int) or fc_day < 0:
+            raise ValueError('fc_day must be a non-negative integer or None.')
+        query['fc_day'] = fc_day
+    return model.objects.filter(**query)
+
+
+def timeseries_layers(datavar, start_date=None, end_date=None, *, area=None, fc_day=None, model=None):
+    """
+    QuerySet of the layers of ``datavar`` with ``start_date <= date <= end_date``.
+
+    Either bound may be None (open). Layers without a date are not part of
+    the series and are left out. Ordered by date, then fc_day, then id.
+    """
+    model = _resolve(model)
+    layers = _filtered(model, datavar, area, fc_day).filter(date__isnull=False)
+    if start_date is not None:
+        layers = layers.filter(date__gte=start_date)
+    if end_date is not None:
+        layers = layers.filter(date__lte=end_date)
+    order = ['date', 'fc_day', 'pk'] if _has_field(model, 'fc_day') else ['date', 'pk']
+    return layers.order_by(*order)
+
+
+def available_dates(datavar, *, area=None, fc_day=None, model=None, descending=True):
+    """
+    The distinct dates of ``datavar``'s layers (newest first by default).
+
+    Layers without a date are left out. For forecasts these are issue dates.
+    """
+    layers = _filtered(_resolve(model), datavar, area, fc_day).filter(date__isnull=False)
+    return list(
+        layers.order_by('-date' if descending else 'date').values_list('date', flat=True).distinct()
+    )
+
+
+def available_fc_days(datavar, *, area=None, model=None, descending=True):
+    """
+    ``{issue date: [lead days]}`` of ``datavar``'s forecast layers.
+
+    Only layers with a date and a non-null fc_day are counted; lead days are
+    ascending, dates newest first by default (in dict order).
+    """
+    model = _resolve(model)
+    if not _has_field(model, 'fc_day'):
+        raise ValueError('{} has no fc_day field.'.format(model._meta.label))
+    layers = _filtered(model, datavar, area, None).filter(date__isnull=False, fc_day__isnull=False)
+    rows = layers.order_by('-date' if descending else 'date', 'fc_day').values_list('date', 'fc_day').distinct()
+    result = {}
+    for date, day in rows:
+        result.setdefault(date, []).append(day)
+    return result
+
+
+def latest_date(datavar, *, area=None, fc_day=None, model=None):
+    """The newest date of ``datavar``'s layers, or None if it has none."""
+    return _filtered(_resolve(model), datavar, area, fc_day).aggregate(latest=Max('date'))['latest']
+
+
+@dataclass(frozen=True)
+class SeriesBandStatistics:
+    """
+    Statistics of one band over the layers of a time series.
+
+    ``min`` and ``max`` are the extremes over every layer with a finite
+    stored min/max. ``mean`` and ``std`` pool the layers whose stored mean
+    and std are usable (finite, std >= 0); the -9999 "not computed"
+    placeholders some source files carry (see RasterLayerParser.
+    extract_metadata) and missing values are skipped, so ``mean_std_layers``
+    can be lower than ``layers``. Pooling is weighted by each layer's pixel
+    count -- the sum of its stored histogram, which counts the band's pixels
+    at the layer's highest zoom level -- when every pooled layer has one
+    (``weighting = 'pixels'``); otherwise every layer counts the same
+    (``weighting = 'equal'``). The pooled std is the population std of the
+    union: sqrt(sum(w * (std**2 + (mean - pooled_mean)**2)) / sum(w)).
+    """
+    layers: int                    # layers matching the query
+    band_layers: int               # of those, layers with a metadata row for the band
+    min: float | None = None
+    max: float | None = None
+    minmax_layers: int = 0         # layers whose min/max were used
+    mean: float | None = None
+    std: float | None = None
+    mean_std_layers: int = 0       # layers whose mean/std were pooled
+    weighting: str | None = None   # 'pixels', 'equal', or None when nothing was pooled
+
+
+def _finite(value):
+    return value is not None and math.isfinite(value)
+
+
+def series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, area=None, fc_day=None,
+                           model=None):
+    """
+    ``SeriesBandStatistics`` of ``band`` over ``timeseries_layers(...)``.
+
+    Reads the stored per-layer statistics (RasterLayerBandMetadata) in two
+    queries; no raster data is read.
+    """
+    layers = timeseries_layers(datavar, start_date, end_date, area=area, fc_day=fc_day, model=model)
+    n_layers = layers.count()
+    rows = list(
+        RasterLayerBandMetadata.objects.filter(
+            rasterlayer_id__in=layers.order_by().values('pk'), band=band,
+        ).values_list('min', 'max', 'mean', 'std', 'hist_values')
+    )
+
+    lows = [row[0] for row in rows if _finite(row[0]) and _finite(row[1]) and row[0] <= row[1]]
+    highs = [row[1] for row in rows if _finite(row[0]) and _finite(row[1]) and row[0] <= row[1]]
+    pooled = [
+        (mean, std, sum(hist or ()))
+        for _, _, mean, std, hist in rows
+        if _finite(mean) and _finite(std) and std >= 0
+    ]
+
+    result = {
+        'layers': n_layers,
+        'band_layers': len(rows),
+        'minmax_layers': len(lows),
+        'min': min(lows) if lows else None,
+        'max': max(highs) if highs else None,
+        'mean_std_layers': len(pooled),
+    }
+    if pooled:
+        if all(count > 0 for _, _, count in pooled):
+            weights = [float(count) for _, _, count in pooled]
+            result['weighting'] = 'pixels'
+        else:
+            weights = [1.0] * len(pooled)
+            result['weighting'] = 'equal'
+        total = sum(weights)
+        mean = sum(w * m for w, (m, _, _) in zip(weights, pooled)) / total
+        variance = sum(w * (s * s + (m - mean) ** 2) for w, (m, s, _) in zip(weights, pooled)) / total
+        result['mean'] = mean
+        result['std'] = math.sqrt(max(variance, 0.0))
+    return SeriesBandStatistics(**result)

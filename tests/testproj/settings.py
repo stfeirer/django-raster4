@@ -16,7 +16,13 @@ INSTALLED_APPS = (
     'django.contrib.gis',
 
     'raster',
+
+    # RasterLayer subclasses for the subclass-signal and time-series tests.
+    'tests.nginxapp',
+    'tests.tsapp',
 )
+
+RASTER_TIMESERIES_MODEL = 'tsapp.MixinLayer'
 
 DATABASES = {
     'default': {

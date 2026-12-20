@@ -18,7 +18,41 @@ unreleased
 
 0.1.0.dev0 (branch ``timeseries``)
 ----------------------------------
-Packaging and compatibility; no new features.
+Time-series core (see ``docs/timeseries.rst``):
+
+* NEW: ``raster.models.TimeSeriesRasterLayerMixin``, an abstract model with
+  ``date``, ``datavar``, ``dataarea``, ``fc_day`` (forecast lead day),
+  ``valid_date`` and an index on ``(datavar, date, fc_day)``.
+  ``RasterLayer`` gets no new fields and there is no new migration. The
+  fields match django-nginx's ``CustomRasterLayer``, which can be rebased onto
+  the mixin without a migration if it keeps its own ``Meta``.
+* NEW: setting ``RASTER_TIMESERIES_MODEL`` and ``raster.timeseries``:
+  ``get_timeseries_model()``, ``timeseries_layers()``, ``available_dates()``,
+  ``available_fc_days()``, ``latest_date()`` and
+  ``series_band_statistics()`` (min/max and pooled mean/std of a band over a
+  series, skipping stored placeholders).
+* NEW: ``raster.tiles.lookup.get_raster_tiles()``: the tiles of many layers
+  at one z/x/y in one query, with the same lower-zoom fallback as
+  ``get_raster_tile()``.
+* BEHAVIOUR: saving a ``RasterLayer`` subclass (multi-table or proxy) now
+  parses it, and a data change resets it, as for ``RasterLayer``; before,
+  the receivers fired for ``RasterLayer`` only and subclasses had to connect
+  copies. Projects with such copies get one parse per save, not two. Set
+  ``RASTER_SUBCLASS_SIGNALS = False`` for the old behaviour. The receivers
+  are now connected without a sender (they check ``issubclass``), and the
+  fields that trigger a reset are exported as ``raster.models.RESET_ON_FIELDS``.
+* BEHAVIOUR: with ``RASTER_USE_CELERY``, ``raster.tasks.parse()`` does not
+  queue a layer whose parse is queued and not yet started (status UNPARSED,
+  last log line "Parse task queued..."); ``parse(id, force=True)`` queues it
+  anyway.
+* Fixed: band mean and std were read from statistics stored in the source
+  file. GeoTIFFs written by ArcGIS Pro store ``STATISTICS_MEAN =
+  STATISTICS_STDDEV = -9999`` ("not computed"), and those placeholders were
+  saved as the layer's statistics (6,355 of 6,368 band rows on one
+  production database). The parser now computes min/max/mean/std from the
+  pixels. Re-parse layers to replace stored placeholders.
+
+Packaging and compatibility:
 
 * MIGRATION: new ``raster.0040_alter_legend_id_alter_legendentry_id_and_more``
   turns the ``id`` of Legend, LegendEntry, LegendSemantics, RasterLayer,
