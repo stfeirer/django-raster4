@@ -30,11 +30,12 @@ Packaging and compatibility; no new features.
   databases that already applied it see nothing to migrate; others get the
   column change on ``migrate``. ``RasterTile.rid`` is unchanged.
 * Packaging moved from ``setup.py`` to ``pyproject.toml``. Requires Python
-  >= 3.10 and Django >= 5.2 (5.2 LTS), < 6.1; Django 4.2 and 5.1 (both past
-  end of support) are no longer supported. Pillow >= 13.0 on Python >= 3.11,
-  the first release without the known Pillow advisories; Pillow 13 dropped
-  Python 3.10, so Python 3.10 gets Pillow >= 12.3, its newest release there
-  (which still has advisories fixed only in 13.0). celery and boto3 are no longer
+  >= 3.11 and Django >= 5.2.20, < 6.2 (5.2 LTS, 6.0, 6.1); Django 4.2 and 5.1
+  (both past end of support) and Python 3.10 (past end of life, and dropped
+  by Pillow 13) are no longer supported. Minimum versions are the lowest
+  releases without known security advisories (pip-audit, 2026-12-19):
+  Django 5.2.20, Pillow 13.0, and boto3 1.34.63 for the ``s3`` extra (the
+  first whose botocore accepts urllib3 2.x). celery and boto3 are no longer
   required: install the ``celery`` extra for ``RASTER_USE_CELERY = True``
   and the ``s3`` extra for ``s3://`` source urls. Using either feature
   without its package raises ``ImproperlyConfigured`` naming the extra;
@@ -55,7 +56,7 @@ Packaging and compatibility; no new features.
 * BEHAVIOUR (numpy >= 2): continuous value-count keys are ``'(0.0, 10.0)'``
   again; with numpy 2 they had become ``'(np.float64(0.0), np.float64(10.0))'``.
 * Tests run in Docker (``docker-compose.test.yml``) against the installed
-  wheel on Python 3.10-3.14, Django 5.2-6.0, GDAL 3.6 and 3.10.
+  wheel on Python 3.11-3.14, Django 5.2-6.1, GDAL 3.6 and 3.10.
 
 0.8
 ---

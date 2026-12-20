@@ -14,20 +14,21 @@ authors = [
     { name = "Mike Flaxman" },
     { name = "Alexandre Serra", email = "me@alexandreserra.com" },
 ]
-# Python 3.10 is the lowest Django 5.2 supports.
-requires-python = ">=3.10"
+# Pillow 13.0 (the floor below) needs Python >= 3.11; Python 3.10 reached end
+# of life in October 2026.
+requires-python = ">=3.11"
 # Tested by docker-compose.test.yml: cells prodlike (Python 3.12 / Django 5.2
-# / GDAL 3.6), current (3.14 / 5.2 / GDAL 3.10), dj6 (3.14 / 6.0), floor
-# (3.10 / Django 5.2.0 / GDAL 3.6 and the lower bounds below) and core (no
-# extras).
+# / GDAL 3.6), current (3.14 / 5.2 / GDAL 3.10), dj6 (3.14 / 6.0), dj61
+# (3.14 / 6.1), floor (3.11 / GDAL 3.6 / exactly the lower bounds below and
+# in the extras) and core (no extras).
+# Lower bounds are the lowest releases without known pip-audit advisories
+# (checked 2026-12-19), not merely the lowest that work.
 dependencies = [
-    "Django>=5.2,<6.1",
+    # 5.2.20: earlier 5.2.x releases have open advisories (7 in 5.2.19).
+    "Django>=5.2.20,<6.2",
     "numpy>=1.24",
-    # Pillow 13.0 is the first release without the pip-audit advisories of
-    # the 12.x line (42 in 12.3.0), but it needs Python >= 3.11; 12.3 is the
-    # newest release that still supports Python 3.10.
-    "Pillow>=13.0; python_version >= '3.11'",
-    "Pillow>=12.3; python_version < '3.11'",
+    # 13.0: the 12.x line has open advisories (42 in 12.3.0).
+    "Pillow>=13.0",
     "pyparsing>=3.0.9",
     # Needed by the models and by migration 0008.
     "django-colorful>=1.3",
@@ -39,13 +40,13 @@ classifiers = [
     "Framework :: Django",
     "Framework :: Django :: 5.2",
     "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -57,8 +58,10 @@ classifiers = [
 [project.optional-dependencies]
 # Asynchronous parsing (RASTER_USE_CELERY = True).
 celery = ["celery>=5.3"]
-# s3:// source URLs on RasterLayer.source_url.
-s3 = ["boto3>=1.26"]
+# s3:// source URLs on RasterLayer.source_url. 1.34.63 is the first boto3
+# whose botocore allows urllib3 2.x on Python >= 3.10, so the extra resolves
+# a urllib3 without the 1.26.x advisories.
+s3 = ["boto3>=1.34.63"]
 
 [project.urls]
 Source = "https://github.com/stfeirer/django-raster4"

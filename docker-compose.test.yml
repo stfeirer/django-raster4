@@ -8,8 +8,9 @@
 #             the production stack after its move to Django 5.2
 #   current   Python 3.14   / Django 5.2 LTS / GDAL 3.10
 #   dj6       Python 3.14   / Django 6.0     / GDAL 3.10
-#   floor     Python 3.10   / Django 5.2.0   / GDAL 3.6.2, lowest declared
-#             dependency versions
+#   dj61      Python 3.14   / Django 6.1     / GDAL 3.10
+#   floor     Python 3.11   / Django 5.2.20  / GDAL 3.6.2, exactly the lowest
+#             declared dependency versions (incl. extras)
 #   core      as `current`, but without the optional extras (no celery, no
 #             boto3): parsing runs synchronously
 #
@@ -96,6 +97,19 @@ services:
       <<: *db-env
       DB_NAME: raster_dj6
 
+  dj61:
+    <<: *cell
+    image: django-raster4-test:dj61
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+      args:
+        PYTHON_IMAGE: python:3.14-slim-trixie
+        CELL: dj61
+    environment:
+      <<: *db-env
+      DB_NAME: raster_dj61
+
   floor:
     <<: *cell
     image: django-raster4-test:floor
@@ -103,7 +117,8 @@ services:
       context: .
       dockerfile: Dockerfile.test
       args:
-        PYTHON_IMAGE: python:3.10-slim-bookworm
+        # bookworm: GDAL 3.6.2, the oldest GDAL in the matrix (as on prod).
+        PYTHON_IMAGE: python:3.11-slim-bookworm
         CELL: floor
     environment:
       <<: *db-env
