@@ -185,10 +185,12 @@ class SeriesBandStatistics:
     can be lower than ``finished_layers``.
 
     Each pooled layer is weighted by its area: its pixel count (the sum of
-    its stored histogram, which counts the band's pixels at the layer's
-    highest zoom level) divided by 4 ** that zoom level, so a layer tiled one
-    level deeper does not weigh 4x as much. A layer without pixel counts is
-    left out of the mean/std (its min/max still count).
+    its stored histogram, which counts the band's pixels at the parser's max
+    zoom level for the layer) divided by 4 ** that zoom level, so a layer
+    tiled one level deeper does not weigh 4x as much. A layer without pixel
+    counts, or without a known max zoom (no metadata max zoom and no
+    ``max_zoom`` of its own), is left out of the mean/std; its min/max still
+    count.
 
     This is area in Web Mercator, not on the ground: a Mercator pixel covers
     cos(latitude)**2 times its nominal area, so layers nearer the poles weigh
@@ -218,6 +220,22 @@ def _finite(value):
     return value is not None and math.isfinite(value)
 
 
+def _histogram_zoom(layer_zoom, metadata_zoom, next_higher):
+    """
+    The zoom level a layer's histogram counts pixels at: the parser's max
+    zoom (RasterLayerParser.max_zoom), i.e. the layer's own ``max_zoom`` if
+    set, else the metadata's, one lower when ``next_higher`` is off. Taken
+    from the layer and its metadata rather than the parse status'
+    ``tile_levels``, which concurrent celery tasks can leave incomplete
+    (each saves the whole status row).
+    """
+    if layer_zoom is not None:
+        return layer_zoom
+    if metadata_zoom is None:
+        return None
+    return metadata_zoom if next_higher else metadata_zoom - 1
+
+
 def _usable_mean_std(mean, std):
     return (_finite(mean) and _finite(std) and std >= 0
             and mean != PLACEHOLDER_STATISTIC and std != PLACEHOLDER_STATISTIC)
@@ -240,16 +258,18 @@ def series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, a
         RasterLayerBandMetadata.objects.filter(
             rasterlayer_id__in=layers.order_by().values('pk'), band=band,
             rasterlayer__parsestatus__status=finished,
-        ).values_list('min', 'max', 'mean', 'std', 'hist_values', 'rasterlayer__parsestatus__tile_levels')
+        ).values_list('min', 'max', 'mean', 'std', 'hist_values',
+                      'rasterlayer__max_zoom', 'rasterlayer__metadata__max_zoom', 'rasterlayer__next_higher')
     )
 
     lows = [row[0] for row in rows if _finite(row[0]) and _finite(row[1]) and row[0] <= row[1]]
     highs = [row[1] for row in rows if _finite(row[0]) and _finite(row[1]) and row[0] <= row[1]]
     pooled = []
-    for _, _, mean, std, hist, levels in rows:
+    for _, _, mean, std, hist, layer_zoom, metadata_zoom, next_higher in rows:
         count = sum(hist or ())
-        if _usable_mean_std(mean, std) and count > 0 and levels:
-            pooled.append((mean, std, count * 4.0 ** -max(levels)))
+        zoom = _histogram_zoom(layer_zoom, metadata_zoom, next_higher)
+        if _usable_mean_std(mean, std) and count > 0 and zoom is not None:
+            pooled.append((mean, std, count * 4.0 ** -zoom))
 
     result = {
         'layers': counts['layers'],

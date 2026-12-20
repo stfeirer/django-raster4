@@ -59,14 +59,21 @@ have nothing left to do, provided they check the parse status before parsing
 (django-nginx's and django-raster-timeseries' copies do). A synchronous parse
 leaves the status FINISHED or FAILED, so a copy does not parse again; with
 celery, a layer with a parse queued since its last reset, started or not, is
-not queued a second time (a WARNING is logged; use the admin action
-"Reparse" or ``raster.tasks.parse(id, force=True)`` for a lost task); a
-reset deletes the stored reprojected copy in a way a second delete does not
-fail on. Remove the copies afterwards.
+not queued a second time (logged at INFO, or as a WARNING once the parse was
+queued more than ``raster.tasks.QUEUED_WARN_AFTER``, 10 minutes, ago; use the
+admin action "Reparse" or ``raster.tasks.parse(id, force=True)`` for a lost
+task); a reset deletes the stored reprojected copy in a way a second delete
+does not fail on. Remove the copies afterwards.
 
 With celery, ``parse()`` sends its tasks when the transaction commits
 (``transaction.on_commit``). In a ``TestCase``, which never commits, wrap the
-save in ``self.captureOnCommitCallbacks(execute=True)`` to send them.
+save in ``self.captureOnCommitCallbacks(execute=True)`` to send them. If
+sending fails (broker down), the layer is marked FAILED with the error in its
+parse log and ``save()`` does not raise.
+
+Known limitation: two data changes of one layer inside one transaction send
+two parse tasks (the queued line of the first is reset by the second); save
+a layer once per transaction.
 
 The receivers for ``RasterLayer`` itself are connected with
 ``sender=RasterLayer`` as in earlier versions, so
@@ -99,9 +106,10 @@ every helper also takes ``model=``):
     values (finite values only; min and max are not checked for -9999),
     and mean and std pooled from the stored per-layer values. For mean/std,
     -9999 placeholders, NaN and missing values are skipped and counted, and
-    each layer is weighted by its area (pixel count normalised for its zoom
-    level). The weights are Web Mercator area, which overweights layers
-    nearer the poles by 1/cos(latitude)**2. See ``SeriesBandStatistics``.
+    each layer is weighted by its area (histogram pixel count normalised
+    for the parser's max zoom of the layer). The weights are Web Mercator
+    area, which overweights layers nearer the poles by 1/cos(latitude)**2.
+    See ``SeriesBandStatistics``.
 
 ``fc_day=None`` means "any lead day" (observed layers have none).
 

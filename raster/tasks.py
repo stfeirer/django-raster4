@@ -1,10 +1,12 @@
+import datetime
 import logging
 import shutil
 import traceback
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.db import transaction
+from django.db import router, transaction
+from raster.models import RasterLayerParseStatus
 from raster.tiles.const import GLOBAL_MAX_ZOOM_LEVEL, MIN_ZOOMLEVEL_TASK_PARALLEL
 from raster.tiles.parser import RasterLayerParser
 
@@ -30,6 +32,12 @@ CELERY_MISSING_MESSAGE = (
 # Parse-log lines written when parse() hands the work to celery.
 QUEUED_MESSAGE = 'Parse task queued, waiting for worker availability.'
 QUEUED_SINGLE_TASK_MESSAGE = 'Parse task queued in all-in-one mode, waiting for worker availability.'
+
+# A parse queued longer ago than this and not ended may have been lost: a
+# request to queue it again is logged as a WARNING. Younger ones (e.g. a
+# project's own copy of the post_save receiver asking right after raster's
+# receiver queued it) are logged at INFO.
+QUEUED_WARN_AFTER = datetime.timedelta(minutes=10)
 
 
 @shared_task
@@ -119,6 +127,64 @@ def parse_is_queued(parsestatus):
                for line in parsestatus.log.split('\n'))
 
 
+def _queued_age(parsestatus):
+    """
+    Time since the last "queued" log line, or None if there is none or its
+    time stamp cannot be read. Log time stamps are local time without a time
+    zone (RasterLayerParser.log uses datetime.now()).
+    """
+    for line in reversed(parsestatus.log.split('\n')):
+        if line.endswith((QUEUED_MESSAGE, QUEUED_SINGLE_TASK_MESSAGE)):
+            try:
+                return datetime.datetime.now() - datetime.datetime.strptime(line[1:20], '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                return None
+    return None
+
+
+def _send_after_commit(rasterlayer_id, send):
+    """
+    Call ``send`` (which hands the parse to celery) when the transaction
+    commits, or at once outside a transaction.
+
+    A send failure (broker down) marks the layer FAILED with the traceback in
+    its parse log, so the queued line does not block a re-queue for ever, and
+    does not stop the other on-commit callbacks of the same commit
+    (``robust=True``: Django logs the exception and goes on). So save() no
+    longer raises for a broker error, even outside a transaction.
+
+    The callback is registered on the database the parse status is written
+    to, which is the one whose commit makes the queued log line visible.
+
+    When celery runs tasks eagerly (``task_always_eager``, tests and
+    development), sending a task runs the parse in this process: its errors
+    are the parse's own (the task has already logged them and marked the
+    layer FAILED), so they propagate as before instead of being recorded as
+    a send failure.
+    """
+    using = router.db_for_write(RasterLayerParseStatus)
+    if _tasks_run_eagerly():
+        transaction.on_commit(send, using=using)
+        return
+
+    def send_or_fail():
+        try:
+            send()
+        except Exception:
+            parser = RasterLayerParser(rasterlayer_id)
+            parser.log('Could not send the parse task:\n' + traceback.format_exc(),
+                       status=parser.rasterlayer.parsestatus.FAILED)
+            raise
+
+    transaction.on_commit(send_or_fail, using=using, robust=True)
+
+
+def _tasks_run_eagerly():
+    """True when celery runs tasks in the calling process (task_always_eager)."""
+    from celery import current_app
+    return bool(current_app.conf.task_always_eager)
+
+
 def parse(rasterlayer_id, force=False):
     """
     Parse raster layer to extract metadata and create tiles.
@@ -136,19 +202,29 @@ def parse(rasterlayer_id, force=False):
       receiver now handles too) from queueing a second parse of one save.
       A queued task that was lost (worker crash, purged broker) is re-queued
       with the admin action "Reparse" (``reparse_rasters``, which resets the
-      layer) or ``parse(id, force=True)``.
+      layer) or ``parse(id, force=True)``. The skip is logged at INFO while
+      the parse was queued less than ``QUEUED_WARN_AFTER`` ago, else as a
+      WARNING naming those two ways out.
+    * If sending the tasks fails (broker down), the layer is marked FAILED
+      and save() does not raise; see ``_send_after_commit``.
     """
     parse_async = getattr(settings, 'RASTER_USE_CELERY', False)
     if parse_async and group is None:
         raise ImproperlyConfigured(CELERY_MISSING_MESSAGE)
 
     parser = RasterLayerParser(rasterlayer_id)
-    if parse_async and not force and parse_is_queued(parser.rasterlayer.parsestatus):
-        logger.warning(
-            'Raster layer %s: a parse was queued and has not ended; not queueing another. '
-            'If the task was lost, use the admin action "Reparse" or raster.tasks.parse(%s, force=True).',
-            rasterlayer_id, rasterlayer_id,
-        )
+    parsestatus = parser.rasterlayer.parsestatus
+    if parse_async and not force and parse_is_queued(parsestatus):
+        age = _queued_age(parsestatus)
+        if age is not None and age < QUEUED_WARN_AFTER:
+            logger.info('Raster layer %s: a parse was queued %s ago; not queueing another.',
+                        rasterlayer_id, age)
+        else:
+            logger.warning(
+                'Raster layer %s: a parse was queued and has not ended; not queueing another. '
+                'If the task was lost, use the admin action "Reparse" or raster.tasks.parse(%s, force=True).',
+                rasterlayer_id, rasterlayer_id,
+            )
         return
     parser.log('Started parsing raster.')
 
@@ -191,9 +267,9 @@ def parse(rasterlayer_id, force=False):
         # is written now, in the same transaction, so a rollback removes it
         # together with the task.
         parser.log(QUEUED_MESSAGE)
-        transaction.on_commit(parsing_task_chain.apply_async)
+        _send_after_commit(rasterlayer_id, parsing_task_chain.apply_async)
     elif parse_async and parse_single_task:
         parser.log(QUEUED_SINGLE_TASK_MESSAGE)
-        transaction.on_commit(lambda: all_in_one.delay(rasterlayer_id, zoom_range))
+        _send_after_commit(rasterlayer_id, lambda: all_in_one.delay(rasterlayer_id, zoom_range))
     else:
         all_in_one(rasterlayer_id, zoom_range)

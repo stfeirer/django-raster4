@@ -27,7 +27,7 @@ from raster.exceptions import RasterAlgebraException
 from raster.models import Legend, RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata
 from raster.shortcuts import get_session_colormap
 from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESIZE
-from raster.tiles.lookup import get_raster_tile
+from raster.tiles.lookup import MAX_LOOKUP_ZOOM, get_raster_tile
 from raster.tiles.utils import tile_bounds, tile_index_range, tile_scale
 from raster.utils import band_data_to_image, colormap_to_rgba, pixel_value_from_point
 
@@ -501,7 +501,12 @@ class ExportView(AlgebraView):
         layers = RasterLayer.objects.filter(id__in=self.get_ids().values())
         # Establish zoom level
         if self.request.GET.get('zoom', None):
-            zlevel = int(self.request.GET.get('zoom'))
+            try:
+                zlevel = int(self.request.GET.get('zoom'))
+            except ValueError:
+                raise RasterAlgebraException('Zoom level is not valid.')
+            if not 0 <= zlevel <= MAX_LOOKUP_ZOOM:
+                raise RasterAlgebraException('Zoom level must be between 0 and {}.'.format(MAX_LOOKUP_ZOOM))
         else:
             # Get highest zoom level of all input layers
             zlevel = self.max_zoom

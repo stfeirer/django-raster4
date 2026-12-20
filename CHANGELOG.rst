@@ -30,12 +30,17 @@ Time-series core (see ``docs/timeseries.rst``):
   ``get_timeseries_model()``, ``timeseries_layers()``, ``available_dates()``,
   ``available_fc_days()``, ``latest_date()`` and
   ``series_band_statistics()`` (min/max and pooled mean/std of a band over
-  the series' finished layers, weighted by Web Mercator area; -9999
-  placeholders and missing values are skipped for mean/std).
+  the series' finished layers, weighted by Web Mercator area -- pixel count
+  at the parser's max zoom, normalised for that zoom; -9999 placeholders and
+  missing values are skipped for mean/std).
 * NEW: ``raster.tiles.lookup.get_raster_tiles()``: the tiles of many layers
   at one z/x/y in one query, with the same lower-zoom fallback as
-  ``get_raster_tile()``. Both refuse zoom levels above 31 (ValueError); the
-  TMS/algebra views answer such requests with an empty tile, as before.
+  ``get_raster_tile()``.
+* BEHAVIOUR: ``get_raster_tile()`` and ``get_raster_tiles()`` refuse zoom
+  levels above 31 (ValueError). The TMS/algebra/pixel views answer such
+  requests with an empty tile (before, a lower-zoom tile was warped up where
+  data existed), and the export view answers a zoom outside 0-31, or one
+  that is not an integer, with 400 (before: a 500, or an export).
 * BEHAVIOUR: saving a ``RasterLayer`` subclass (multi-table or proxy) now
   parses it, and a data change resets it, as for ``RasterLayer``; before,
   the receivers fired for ``RasterLayer`` only and subclasses had to connect
@@ -56,9 +61,16 @@ Time-series core (see ``docs/timeseries.rst``):
   that need the tasks to run use ``captureOnCommitCallbacks(execute=True)``.
   It also does not queue a layer that has a parse queued since its last
   reset and not ended (status UNPARSED and a "Parse task queued..." line in
-  the log), whether or not a worker started it; it logs a WARNING instead.
-  A lost task is re-queued with the admin action "Reparse" or
-  ``parse(id, force=True)``. Before, a re-save re-queued it.
+  the log), whether or not a worker started it. The skip is logged at INFO
+  while the parse was queued less than ``raster.tasks.QUEUED_WARN_AFTER``
+  (10 minutes) ago -- a project's own copy of the post_save receiver asks
+  for every queued save --, after that as a WARNING. A lost task is
+  re-queued with the admin action "Reparse" or ``parse(id, force=True)``.
+  Before, a re-save re-queued it. If sending the tasks fails (broker down),
+  the layer is marked FAILED with the error in its parse log, the other
+  layers of the same commit still get their tasks, and ``save()`` does not
+  raise (before, the error rolled the save back, or raised from ``save()``
+  outside a transaction).
 * Fixed: band mean and std were read from statistics stored in the source
   file. GeoTIFFs written by ArcGIS Pro store ``STATISTICS_MEAN =
   STATISTICS_STDDEV = -9999`` ("not computed"), and those placeholders were

@@ -68,6 +68,14 @@ class RasterAlgebraViewTests(RasterTestCase):
         self.unzip_response(response)
         self.check_exported_raster()
 
+    def test_export_invalid_zoom(self):
+        # Review R2-7: zoom levels the tile lookup refuses (above 31), and
+        # zoom values that are not integers, are a bad request, not a 500.
+        bbox = '-82.78,27.83,-82.7799999,27.8300001'
+        for zoom in ('32', '-1', 'abc', '1e3'):
+            with self.subTest(zoom=zoom):
+                self.assertEqual(self.get_export(bbox=bbox, zoom=zoom).status_code, 400)
+
     def test_export_request_too_large(self):
         # Get export url
         response = self.get_export(bbox='0,0,45,45')

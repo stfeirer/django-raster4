@@ -7,6 +7,7 @@ each reset once, not twice.
 These tests use only tests.nginxapp, whose models also load with older
 versions of the package.
 """
+import datetime
 import importlib.util
 import os
 import shutil
@@ -20,6 +21,7 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import override_settings
 from raster import models as raster_models
 from raster import tasks
+from raster.exceptions import RasterException
 from raster.models import RasterLayer, RasterLayerMetadata, RasterLayerParseStatus, RasterLayerReprojected, RasterTile
 from raster.tiles.parser import RasterLayerParser
 from tests.nginxapp.models import CopiesLayer, PlainSubclassLayer, ProxyLayer
@@ -138,6 +140,11 @@ class QueuedParseTests(SubclassSignalTestCase):
         patcher = mock.patch.object(tasks.all_in_one, 'delay')
         self.delay = patcher.start()
         self.addCleanup(patcher.stop)
+        # The test settings run celery eagerly; these tests stand for a
+        # broker and a worker, where sending a task only publishes it.
+        patcher = mock.patch.object(tasks, '_tasks_run_eagerly', return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_subclass_with_copied_receivers_is_queued_once(self):
         layer = self.create(CopiesLayer)
@@ -189,9 +196,11 @@ class QueuedParseTests(SubclassSignalTestCase):
 
     def test_skipped_requeue_is_logged_with_the_way_out(self):
         # Review F4: a re-save of a layer whose queued parse never ran does
-        # not queue it again; the log says how to.
+        # not queue it again; the log says how to. (Review R2-4: the warning
+        # is for a parse queued longer than QUEUED_WARN_AFTER ago.)
         layer = self.create(RasterLayer)
-        with self.assertLogs('raster.tasks', level='WARNING') as logs:
+        with mock.patch.object(tasks, 'QUEUED_WARN_AFTER', datetime.timedelta(0)), \
+                self.assertLogs('raster.tasks', level='WARNING') as logs:
             with self.settings(MEDIA_ROOT=self.media_root):
                 RasterLayer.objects.get(pk=layer.pk).save()
         resave = self.delay.call_count
@@ -218,6 +227,52 @@ class QueuedParseTests(SubclassSignalTestCase):
                 self.create(PlainSubclassLayer)
                 raise RuntimeError('rolled back')
         self.assertEqual(self.delay.call_count, 0)
+
+    def test_fresh_queue_is_skipped_without_a_warning(self):
+        # Review R2-4: a project's copy of the post_save receiver asks for
+        # the parse raster's receiver has just queued; that is not a lost task.
+        with self.assertLogs('raster.tasks', level='INFO') as logs:
+            self.create(CopiesLayer)
+        self.assertEqual(self.delay.call_count, 1)
+        self.assertEqual([record.levelname for record in logs.records], ['INFO'])
+        self.assertIn('not queueing another', logs.output[0])
+
+    def test_send_failure_at_commit_marks_the_layer_failed(self):
+        # Review R2-1: a broker error when the tasks are sent after commit
+        # must not leave the layer queued for ever (the queued line blocks a
+        # re-queue), nor stop the tasks of other layers in the same commit.
+        self.delay.side_effect = [OSError('broker down'), None]
+        error = None
+        try:
+            with transaction.atomic():
+                first = self.create(PlainSubclassLayer)
+                second = self.create(PlainSubclassLayer)
+        except OSError as exc:
+            error = str(exc)
+        with self.settings(MEDIA_ROOT=self.media_root):
+            PlainSubclassLayer.objects.get(pk=second.pk).save()
+        status_first, status_second = self.status(first), self.status(second)
+        self.assertEqual(
+            (error, self.delay.call_count, status_first.get_status_display(), status_second.get_status_display(),
+             tasks.parse_is_queued(status_first), tasks.parse_is_queued(status_second)),
+            (None, 2, 'Failed parsing', 'Layer not yet parsed', False, True),
+        )
+        self.assertIn('Could not send the parse task', status_first.log)
+        self.assertIn('broker down', status_first.log)
+
+
+@skipUnless(HAS_CELERY, 'celery (the "celery" extra) is not installed')
+@override_settings(RASTER_USE_CELERY=True)
+class EagerParseErrorTests(SubclassSignalTestCase):
+    """The test settings run celery eagerly: sending a task runs the parse."""
+
+    def test_parse_error_propagates_and_is_not_a_send_failure(self):
+        self.assertTrue(tasks._tasks_run_eagerly())
+        with self.assertRaisesMessage(RasterException, 'Failed to compute max zoom'):
+            self.create(PlainSubclassLayer, srid=4326)
+        status = RasterLayerParseStatus.objects.get(rasterlayer__name='Subclass')
+        self.assertEqual(status.status, status.FAILED)
+        self.assertNotIn('Could not send the parse task', status.log)
 
 
 @skipUnless(HAS_CELERY, 'celery (the "celery" extra) is not installed')
@@ -260,9 +315,22 @@ class QueuedParseInTestCaseTests(TestCase):
 class DisconnectTests(SubclassSignalTestCase):
     """Review F8: the documented ways to switch the receivers off."""
 
+    def setUp(self):
+        super().setUp()
+        # Restore the receiver lists as they were (review R2-5): connecting
+        # the receivers again would append them after the project copies in
+        # tests.nginxapp, so later tests would run the copies first.
+        for signal in (pre_save, post_save):
+            self.addCleanup(self.restore_receivers, signal, list(signal.receivers))
+
+    @staticmethod
+    def restore_receivers(signal, receivers):
+        with signal.lock:
+            signal.receivers = receivers
+            signal.sender_receivers_cache.clear()
+
     def disconnect(self, signal, receiver, **kwargs):
         self.assertTrue(signal.disconnect(receiver, **kwargs))
-        self.addCleanup(signal.connect, receiver, **kwargs)
 
     def test_old_style_disconnect_for_raster_layer(self):
         self.disconnect(post_save, raster_models.parse_raster_layer_if_status_is_unparsed, sender=RasterLayer)
@@ -275,17 +343,33 @@ class DisconnectTests(SubclassSignalTestCase):
     def test_disconnect_subclass_receivers_by_dispatch_uid(self):
         for signal, uid in ((pre_save, raster_models.SUBCLASS_PRE_SAVE_UID),
                             (post_save, raster_models.SUBCLASS_POST_SAVE_UID)):
-            self.assertTrue(signal.disconnect(dispatch_uid=uid))
-        self.addCleanup(pre_save.connect, raster_models.reset_parse_log_if_subclass_data_changed,
-                        dispatch_uid=raster_models.SUBCLASS_PRE_SAVE_UID)
-        self.addCleanup(post_save.connect, raster_models.parse_subclass_layer_if_status_is_unparsed,
-                        dispatch_uid=raster_models.SUBCLASS_POST_SAVE_UID)
+            self.disconnect(signal, None, dispatch_uid=uid)
         layer = self.create(PlainSubclassLayer)
         self.assertFalse(RasterLayerParseStatus.objects.filter(rasterlayer_id=layer.pk).exists())
         self.assertParsedOnce(self.create(RasterLayer))
 
     def test_raster_layer_is_parsed_once(self):
         self.assertParsedOnce(self.create(RasterLayer))
+
+
+class ZzReceiverOrderTests(SimpleTestCase):
+    """
+    Review R2-5: raster's receivers run before a project's copies.
+
+    Named to sort after DisconnectTests (same runner group, same module), so a
+    test that reconnects receivers at the end of the list makes this fail.
+    """
+
+    def test_raster_receivers_run_before_the_copies(self):
+        for signal, ours, copy in ((post_save, 'parse_subclass_layer_if_status_is_unparsed',
+                                    'custom_rasterlayer_postsave'),
+                                   (pre_save, 'reset_parse_log_if_subclass_data_changed',
+                                    'custom_rasterlayer_presave')):
+            live = signal._live_receivers(CopiesLayer)
+            if isinstance(live, tuple) and len(live) == 2:  # Django >= 5.0: (sync, async)
+                live = list(live[0]) + list(live[1])
+            names = [receiver.__name__ for receiver in live]
+            self.assertLess(names.index(ours), names.index(copy), names)
 
 
 class ParseIsQueuedTests(SimpleTestCase):

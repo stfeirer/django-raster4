@@ -11,7 +11,7 @@ from django.contrib.gis.gdal import GDALRaster
 from django.core.exceptions import ImproperlyConfigured
 from django.test import TestCase
 from django.test.utils import override_settings
-from raster.models import RasterLayer, RasterLayerBandMetadata, RasterLayerParseStatus, RasterTile
+from raster.models import RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata, RasterLayerParseStatus, RasterTile
 from raster.tiles.const import WEB_MERCATOR_SRID
 from raster.tiles.lookup import get_raster_tile, get_raster_tiles
 from raster.tiles.utils import tile_bounds, tile_scale
@@ -150,12 +150,48 @@ class SeriesBandStatisticsTests(TestCase):
         hist[0] = values.get('count', 0)
         RasterLayerBandMetadata.objects.filter(pk=meta.pk).update(hist_values=hist)
 
-    def layer(self, day, datavar='ndvi', status=RasterLayerParseStatus.FINISHED, zoom=9):
-        """A layer whose parse ended with ``status``, tiled up to ``zoom``."""
-        layer = MixinLayer.objects.create(name=str(day), datavar=datavar, date=day)
+    def layer(self, day, datavar='ndvi', status=RasterLayerParseStatus.FINISHED, zoom=9, tile_levels=None,
+              **fields):
+        """
+        A layer whose parse ended with ``status``, tiled up to ``zoom`` (the
+        metadata's max zoom, as the parser stores it). ``tile_levels``
+        defaults to 0..zoom; ``fields`` are RasterLayer fields.
+        """
+        layer = MixinLayer.objects.create(name=str(day), datavar=datavar, date=day, **fields)
         RasterLayerParseStatus.objects.filter(rasterlayer_id=layer.pk).update(
-            status=status, tile_levels=list(range(zoom + 1)))
+            status=status, tile_levels=list(range(zoom + 1)) if tile_levels is None else tile_levels)
+        RasterLayerMetadata.objects.filter(rasterlayer_id=layer.pk).update(max_zoom=zoom)
         return layer
+
+    def test_mixed_zoom_levels_and_a_layer_without_counts(self):
+        # Review R2-6 probe P3-1.
+        self.band(self.layer(D(2026, 1, 1), zoom=9), min=0, max=2, mean=1, std=0.5, count=1000)
+        self.band(self.layer(D(2026, 1, 2), zoom=10), min=1, max=5, mean=3, std=1, count=2000)
+        self.band(self.layer(D(2026, 1, 3), zoom=9), min=100, max=100, mean=100, std=1, count=0)
+        stats = series_band_statistics('ndvi')
+        self.assertEqual(
+            (self.summary(stats), stats.min, stats.max, stats.minmax_layers, stats.finished_layers),
+            (('pixels', 1.6667, 1.1785, 2), 0.0, 100.0, 3, 3),
+        )
+
+    def test_weighting_zoom_does_not_depend_on_tile_levels(self):
+        # Review R2-6: tile_levels can miss a level (concurrent celery tasks
+        # each save the whole parse-status row); the histogram's zoom is the
+        # parser's max zoom, which the metadata row records.
+        self.band(self.layer(D(2026, 1, 1), zoom=9), min=1, max=1, mean=1, std=0, count=1000)
+        self.band(self.layer(D(2026, 1, 2), zoom=10, tile_levels=list(range(10))),
+                  min=3, max=3, mean=3, std=0, count=4000)
+        self.assertEqual(self.summary(series_band_statistics('ndvi')), ('pixels', 2.0, 1.0, 2))
+
+    def test_weighting_zoom_follows_the_parser(self):
+        # RasterLayerParser.max_zoom: the layer's own max_zoom if set, else the
+        # metadata's, one lower when next_higher is off.
+        self.band(self.layer(D(2026, 1, 1), zoom=9), min=1, max=1, mean=1, std=0, count=1000)
+        self.band(self.layer(D(2026, 1, 2), zoom=12, max_zoom=10, tile_levels=list(range(11))),
+                  min=3, max=3, mean=3, std=0, count=4000)
+        self.band(self.layer(D(2026, 1, 3), zoom=11, next_higher=False, tile_levels=list(range(11))),
+                  min=3, max=3, mean=3, std=0, count=4000)
+        self.assertEqual(self.summary(series_band_statistics('ndvi')), ('pixels', round(7 / 3, 4), 0.9428, 3))
 
     def summary(self, stats):
         return (stats.weighting, round(stats.mean, 4), round(stats.std, 4), stats.mean_std_layers)
