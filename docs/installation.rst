@@ -47,3 +47,51 @@ to your project's settings to tell django-raster to use it::
     RASTER_USE_CELERY = True
 
 .. _Celery: http://celeryproject.org
+
+
+Upgrading to migration 0040
+---------------------------
+Migration ``raster.0040_alter_legend_id_alter_legendentry_id_and_more``
+turns the ids of eight django-raster tables, and the foreign keys to them,
+into ``bigint``. It is a copy of the migration ``makemigrations`` generated
+inside site-packages for projects with ``DEFAULT_AUTO_FIELD =
+BigAutoField`` and earlier versions of the package. Check which case your
+database is in before running ``migrate``::
+
+    SELECT name FROM django_migrations WHERE app = 'raster' AND name LIKE '0040%';
+
+* **0040_alter_legend_id_alter_legendentry_id_and_more is listed.** Nothing
+  to do: ``migrate`` sees it as applied.
+* **Another 0040 is listed** (one ``makemigrations`` generated inside
+  site-packages under a different name). pip removes only the files it
+  installed, so that generated file can survive an upgrade next to this
+  package's 0040, and ``migrate`` then stops with "Conflicting migrations
+  detected". Compare the two files; if they make the same change, delete
+  the leftover file from ``site-packages/raster/migrations/``, record this
+  package's migration as applied with
+  ``manage.py migrate raster 0040_alter_legend_id_alter_legendentry_id_and_more --fake``,
+  and point your own migrations that depend on the old name at the new one.
+* **No 0040 is listed** (the database was built with a version that stopped
+  at 0039). Choose one of:
+
+  - **Run it.** The migration rewrites ``raster_rastertile`` -- including the
+    raster data stored out of line (TOAST) -- and the smaller tables under an
+    ACCESS EXCLUSIVE lock, in one transaction. Tiles can be neither read nor
+    written until it ends, and the database needs free disk space of at least
+    the table's size while it runs::
+
+        SELECT pg_size_pretty(pg_total_relation_size('raster_rastertile'));
+
+    The SQL (``manage.py sqlmigrate raster 0040`` on a database at 0039)
+    includes, for the tile table::
+
+        SET CONSTRAINTS "raster_rastertile_rasterlayer_id_5adf9f02_fk_raster_ra" IMMEDIATE; ALTER TABLE "raster_rastertile" DROP CONSTRAINT "raster_rastertile_rasterlayer_id_5adf9f02_fk_raster_ra";
+        ALTER TABLE "raster_rasterlayer" ALTER COLUMN "id" TYPE bigint USING "id"::bigint;
+        ALTER TABLE "raster_rastertile" ALTER COLUMN "rasterlayer_id" TYPE bigint USING "rasterlayer_id"::bigint;
+        ALTER TABLE "raster_rastertile" ADD CONSTRAINT "raster_rastertile_rasterlayer_id_5adf9f02_fk" FOREIGN KEY ("rasterlayer_id") REFERENCES "raster_rasterlayer" ("id") DEFERRABLE INITIALLY DEFERRED;
+
+    (the constraint name hashes depend on the database).
+  - **Fake it**: ``manage.py migrate raster 0040 --fake``. The columns stay
+    32-bit integers while Django's model state says ``bigint``. That works
+    as long as ids stay below 2**31 (2,147,483,647); run the migration
+    properly before then, in a maintenance window.

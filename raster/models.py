@@ -297,16 +297,19 @@ def handles_layer_signals(sender):
 
     Always for ``RasterLayer``. For subclasses (multi-table and proxy) too,
     unless ``RASTER_SUBCLASS_SIGNALS = False``. Before, the receivers were
-    connected with ``sender=RasterLayer``, which Django matches by identity,
-    so saving a subclass instance never parsed it and every project with a
-    subclass connected its own copies of these receivers. Those copies can
-    stay: see the notes in both receivers and in ``raster.tasks.parse``.
+    connected with ``sender=RasterLayer`` only, which Django matches by
+    identity, so saving a subclass instance never parsed it and every project
+    with a subclass connected its own copies of these receivers. Those copies
+    can stay: see the notes in the receivers and in ``raster.tasks.parse``.
     """
     if not (isinstance(sender, type) and issubclass(sender, RasterLayer)):
         return False
-    if sender is RasterLayer:
-        return True
-    return getattr(settings, 'RASTER_SUBCLASS_SIGNALS', True)
+    return sender is RasterLayer or _subclass_signals_on(sender)
+
+
+def _subclass_signals_on(sender):
+    return (sender is not RasterLayer and isinstance(sender, type) and issubclass(sender, RasterLayer)
+            and getattr(settings, 'RASTER_SUBCLASS_SIGNALS', True))
 
 
 def _reset_field_value(layer, field):
@@ -314,10 +317,7 @@ def _reset_field_value(layer, field):
     return value.name if field == 'rasterfile' else value
 
 
-@receiver(pre_save, dispatch_uid='raster.models.reset_parse_log_if_data_changed')
-def reset_parse_log_if_data_changed(sender, instance, **kwargs):
-    if not handles_layer_signals(sender):
-        return
+def _reset_if_data_changed(instance):
     try:
         obj = RasterLayer.objects.get(pk=instance.pk)
     except RasterLayer.DoesNotExist:
@@ -338,22 +338,58 @@ def reset_parse_log_if_data_changed(sender, instance, **kwargs):
         if reprojected.is_cached(instance):
             reprojected.delete_cached_value(instance)
         # Resetting twice (here and in a project's copy) is harmless.
-        instance.parsestatus.reset()
+        try:
+            instance.parsestatus.reset()
+        except RasterLayerParseStatus.DoesNotExist:
+            # Saved while these receivers ignored it (RASTER_SUBCLASS_SIGNALS
+            # off, bulk_create): post_save creates the status and parses.
+            pass
 
 
-@receiver(post_save, dispatch_uid='raster.models.parse_raster_layer_if_status_is_unparsed')
-def parse_raster_layer_if_status_is_unparsed(sender, instance, created, **kwargs):
+def _parse_if_unparsed(instance):
     # A project's own copy of this receiver, running after this one, finds
     # the status FINISHED or FAILED after a synchronous parse and does
     # nothing; after a queued (celery) parse it calls parse() again, which
     # then sees the queued parse and does not queue a second one.
-    if not handles_layer_signals(sender):
-        return
     from raster.tasks import parse
     RasterLayerMetadata.objects.get_or_create(rasterlayer=instance)
     status, created = RasterLayerParseStatus.objects.get_or_create(rasterlayer=instance)
     if (instance.rasterfile.name or instance.source_url) and status.status == status.UNPARSED:
         parse(instance.id)
+
+
+# Receivers for RasterLayer itself, connected exactly as in earlier versions
+# (sender=RasterLayer, no dispatch_uid), so the documented way to switch them
+# off still works:
+#   post_save.disconnect(parse_raster_layer_if_status_is_unparsed, sender=RasterLayer)
+@receiver(pre_save, sender=RasterLayer)
+def reset_parse_log_if_data_changed(sender, instance, **kwargs):
+    _reset_if_data_changed(instance)
+
+
+@receiver(post_save, sender=RasterLayer)
+def parse_raster_layer_if_status_is_unparsed(sender, instance, created, **kwargs):
+    _parse_if_unparsed(instance)
+
+
+# Receivers for subclasses (multi-table and proxy), connected for any sender
+# because Django matches senders by identity. They skip RasterLayer itself
+# (handled above) and do nothing when RASTER_SUBCLASS_SIGNALS is False.
+# Switch them off with e.g. post_save.disconnect(dispatch_uid=SUBCLASS_POST_SAVE_UID).
+SUBCLASS_PRE_SAVE_UID = 'raster.models.reset_parse_log_if_subclass_data_changed'
+SUBCLASS_POST_SAVE_UID = 'raster.models.parse_subclass_layer_if_status_is_unparsed'
+
+
+@receiver(pre_save, dispatch_uid=SUBCLASS_PRE_SAVE_UID)
+def reset_parse_log_if_subclass_data_changed(sender, instance, **kwargs):
+    if _subclass_signals_on(sender):
+        _reset_if_data_changed(instance)
+
+
+@receiver(post_save, dispatch_uid=SUBCLASS_POST_SAVE_UID)
+def parse_subclass_layer_if_status_is_unparsed(sender, instance, created, **kwargs):
+    if _subclass_signals_on(sender):
+        _parse_if_unparsed(instance)
 
 
 class RasterLayerReprojected(models.Model):

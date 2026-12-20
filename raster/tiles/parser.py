@@ -293,6 +293,11 @@ class RasterLayerParser(object):
             # statistics give the same values as before: GDAL computed them
             # from the pixels then too.
             smin, smax, smean, sstd = band.statistics(refresh=True)
+            if smin is None:
+                # GDAL cannot compute statistics for a band without valid
+                # pixels; keep what the file stores (old behaviour) so such a
+                # layer still parses, with no tiles.
+                smin, smax, smean, sstd = band.statistics()
             bandmeta.nodata_value = band.nodata_value
             bandmeta.min = smin
             bandmeta.max = smax

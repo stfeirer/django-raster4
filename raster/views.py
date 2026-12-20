@@ -153,7 +153,12 @@ class RasterView(View):
             tilex = int(self.kwargs.get('x'))
             tiley = int(self.kwargs.get('y'))
 
-        return get_raster_tile(layer_id, tilez, tilex, tiley)
+        try:
+            return get_raster_tile(layer_id, tilez, tilex, tiley)
+        except ValueError:
+            # Zoom levels above 31 hold no tiles; answer with an empty tile
+            # as for any other missing tile.
+            return None
 
     def get_layer(self):
         """

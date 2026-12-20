@@ -4,6 +4,7 @@ import traceback
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from django.db import transaction
 from raster.tiles.const import GLOBAL_MAX_ZOOM_LEVEL, MIN_ZOOMLEVEL_TASK_PARALLEL
 from raster.tiles.parser import RasterLayerParser
 
@@ -104,28 +105,38 @@ def all_in_one(rasterlayer_id, zoom_range):
 
 def parse_is_queued(parsestatus):
     """
-    True if a celery parse of the layer is queued and no worker has started it.
+    True if a celery parse of the layer was queued and has not ended.
 
-    That is: the status is still UNPARSED and the last line of the parse log
-    is the "queued" line parse() writes. A worker's first step logs another
-    line, and ``RasterLayerParseStatus.reset()`` empties the log.
+    That is: the status is still UNPARSED and the parse log has a "queued"
+    line parse() wrote. The status stays UNPARSED while a worker clears the
+    old tiles, copies the file and extracts metadata, so any queued line
+    counts, not only the last one. ``RasterLayerParseStatus.reset()`` empties
+    the log; a finished or failed parse changes the status.
     """
     if parsestatus.status != parsestatus.UNPARSED or not parsestatus.log:
         return False
-    last_line = parsestatus.log.rsplit('\n', 1)[-1]
-    return last_line.endswith((QUEUED_MESSAGE, QUEUED_SINGLE_TASK_MESSAGE))
+    return any(line.endswith((QUEUED_MESSAGE, QUEUED_SINGLE_TASK_MESSAGE))
+               for line in parsestatus.log.split('\n'))
 
 
 def parse(rasterlayer_id, force=False):
     """
     Parse raster layer to extract metadata and create tiles.
 
-    With celery (``RASTER_USE_CELERY``), a layer whose parse is already
-    queued and not yet started is not queued a second time unless ``force``
-    is True. This keeps a project that still connects its own copy of the
-    post_save receiver for a RasterLayer subclass (which raster's receiver
-    now handles too) from queueing two parses of one save; two queued parses
-    of a layer would run concurrently and both write its tiles.
+    With celery (``RASTER_USE_CELERY``):
+
+    * The tasks are sent when the current database transaction commits
+      (``transaction.on_commit``; at once outside a transaction), so a worker
+      never starts on a layer, or a new file, it cannot see yet.
+    * A layer with a parse queued since its last reset, started or not, is
+      not queued again unless ``force`` is True. Two parses of one layer
+      would run at the same time and the second would delete the first's
+      tiles. This also keeps a project that still connects its own copy of
+      the post_save receiver for a RasterLayer subclass (which raster's
+      receiver now handles too) from queueing a second parse of one save.
+      A queued task that was lost (worker crash, purged broker) is re-queued
+      with the admin action "Reparse" (``reparse_rasters``, which resets the
+      layer) or ``parse(id, force=True)``.
     """
     parse_async = getattr(settings, 'RASTER_USE_CELERY', False)
     if parse_async and group is None:
@@ -133,7 +144,11 @@ def parse(rasterlayer_id, force=False):
 
     parser = RasterLayerParser(rasterlayer_id)
     if parse_async and not force and parse_is_queued(parser.rasterlayer.parsestatus):
-        logger.info('Raster layer %s: a parse is already queued, not queueing another.', rasterlayer_id)
+        logger.warning(
+            'Raster layer %s: a parse was queued and has not ended; not queueing another. '
+            'If the task was lost, use the admin action "Reparse" or raster.tasks.parse(%s, force=True).',
+            rasterlayer_id, rasterlayer_id,
+        )
         return
     parser.log('Started parsing raster.')
 
@@ -172,11 +187,13 @@ def parse(rasterlayer_id, force=False):
             | send_success_signal.si(rasterlayer_id)
         )
 
-        # Apply the parsing chain
+        # Apply the parsing chain once the layer is committed. The log line
+        # is written now, in the same transaction, so a rollback removes it
+        # together with the task.
         parser.log(QUEUED_MESSAGE)
-        parsing_task_chain.apply_async()
+        transaction.on_commit(parsing_task_chain.apply_async)
     elif parse_async and parse_single_task:
         parser.log(QUEUED_SINGLE_TASK_MESSAGE)
-        all_in_one.delay(rasterlayer_id, zoom_range)
+        transaction.on_commit(lambda: all_in_one.delay(rasterlayer_id, zoom_range))
     else:
         all_in_one(rasterlayer_id, zoom_range)

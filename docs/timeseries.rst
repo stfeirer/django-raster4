@@ -55,12 +55,26 @@ parsed on save).
 
 Projects that connected their own copies of the receivers for a subclass can
 keep them while they switch: raster's receivers run first and the copies then
-have nothing left to do. A synchronous parse leaves the status FINISHED or
-FAILED, so a copy does not parse again; a queued celery parse that no worker
-has started is not queued a second time (pass ``force=True`` to
-``raster.tasks.parse`` to queue one anyway); a reset deletes the stored
-reprojected copy in a way a second delete does not fail on. Remove the copies
-afterwards.
+have nothing left to do, provided they check the parse status before parsing
+(django-nginx's and django-raster-timeseries' copies do). A synchronous parse
+leaves the status FINISHED or FAILED, so a copy does not parse again; with
+celery, a layer with a parse queued since its last reset, started or not, is
+not queued a second time (a WARNING is logged; use the admin action
+"Reparse" or ``raster.tasks.parse(id, force=True)`` for a lost task); a
+reset deletes the stored reprojected copy in a way a second delete does not
+fail on. Remove the copies afterwards.
+
+With celery, ``parse()`` sends its tasks when the transaction commits
+(``transaction.on_commit``). In a ``TestCase``, which never commits, wrap the
+save in ``self.captureOnCommitCallbacks(execute=True)`` to send them.
+
+The receivers for ``RasterLayer`` itself are connected with
+``sender=RasterLayer`` as in earlier versions, so
+``post_save.disconnect(parse_raster_layer_if_status_is_unparsed,
+sender=RasterLayer)`` still switches off parsing on save for
+``RasterLayer``. Subclasses are handled by separate receivers; switch those
+off with ``post_save.disconnect(dispatch_uid=raster.models.SUBCLASS_POST_SAVE_UID)``
+(and ``pre_save`` / ``SUBCLASS_PRE_SAVE_UID``), or with the setting.
 
 Lookups
 -------
@@ -81,16 +95,22 @@ every helper also takes ``model=``):
     Newest date, or None.
 
 ``series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, area=None, fc_day=None, model=None)``
-    Min/max over the layers, and their mean and std pooled from the stored
-    per-layer values (weighted by pixel count). Stored placeholders (-9999,
-    NaN, missing) are skipped and counted; see ``SeriesBandStatistics``.
+    Over the layers whose parse finished: min/max of the stored per-layer
+    values (finite values only; min and max are not checked for -9999),
+    and mean and std pooled from the stored per-layer values. For mean/std,
+    -9999 placeholders, NaN and missing values are skipped and counted, and
+    each layer is weighted by its area (pixel count normalised for its zoom
+    level). The weights are Web Mercator area, which overweights layers
+    nearer the poles by 1/cos(latitude)**2. See ``SeriesBandStatistics``.
 
 ``fc_day=None`` means "any lead day" (observed layers have none).
 
 ``raster.tiles.lookup.get_raster_tiles(layer_ids, tilez, tilex, tiley)``
 returns ``{layer_id: GDALRaster}`` for many layers at one tile in one query,
 falling back per layer to the nearest lower zoom level like
-``get_raster_tile``.
+``get_raster_tile``. When a layer has several tiles at one index it uses the
+lowest ``rid`` (``get_raster_tile`` takes whichever comes first). Zoom levels
+above 31 raise ValueError in both.
 
 Band statistics
 ---------------
@@ -98,7 +118,9 @@ Band min/max/mean/std are now computed from the pixels at parse time. Before,
 statistics stored in the file were used as they were, and GeoTIFFs written by
 ArcGIS Pro store ``STATISTICS_MEAN = STATISTICS_STDDEV = -9999`` when only
 min and max were computed. Layers parsed earlier keep their stored values
-until they are parsed again.
+until they are parsed again. For a band without valid pixels GDAL cannot
+compute statistics; the parser then keeps what the file stores, as before,
+and the layer parses with no tiles.
 
 Tile index for large tables
 ---------------------------

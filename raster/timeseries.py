@@ -20,8 +20,8 @@ from dataclasses import dataclass
 from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
-from django.db.models import Max
-from raster.models import RasterLayer, RasterLayerBandMetadata
+from django.db.models import Count, Max, Q
+from raster.models import RasterLayer, RasterLayerBandMetadata, RasterLayerParseStatus
 
 SETTING_NAME = 'RASTER_TIMESERIES_MODEL'
 
@@ -170,19 +170,35 @@ class SeriesBandStatistics:
     """
     Statistics of one band over the layers of a time series.
 
-    ``min`` and ``max`` are the extremes over every layer with a finite
-    stored min/max. ``mean`` and ``std`` pool the layers whose stored mean
-    and std are usable (finite, std >= 0); the -9999 "not computed"
-    placeholders some source files carry (see RasterLayerParser.
-    extract_metadata) and missing values are skipped, so ``mean_std_layers``
-    can be lower than ``layers``. Pooling is weighted by each layer's pixel
-    count -- the sum of its stored histogram, which counts the band's pixels
-    at the layer's highest zoom level -- when every pooled layer has one
-    (``weighting = 'pixels'``); otherwise every layer counts the same
-    (``weighting = 'equal'``). The pooled std is the population std of the
-    union: sqrt(sum(w * (std**2 + (mean - pooled_mean)**2)) / sum(w)).
+    Only layers whose parse FINISHED count: a layer being parsed stores its
+    mean/std before its histogram is complete, and a failed one may hold
+    partial values.
+
+    ``min`` and ``max`` are the extremes over those layers' finite stored
+    min/max. They are not checked for placeholders: the files that carry
+    -9999 placeholders store a real min and max.
+
+    ``mean`` and ``std`` pool the layers whose stored mean and std are
+    usable: finite, std >= 0, and neither equal to -9999, the "not computed"
+    placeholder some source files carry (see RasterLayerParser.
+    extract_metadata). Missing values are skipped too, so ``mean_std_layers``
+    can be lower than ``finished_layers``.
+
+    Each pooled layer is weighted by its area: its pixel count (the sum of
+    its stored histogram, which counts the band's pixels at the layer's
+    highest zoom level) divided by 4 ** that zoom level, so a layer tiled one
+    level deeper does not weigh 4x as much. A layer without pixel counts is
+    left out of the mean/std (its min/max still count).
+
+    This is area in Web Mercator, not on the ground: a Mercator pixel covers
+    cos(latitude)**2 times its nominal area, so layers nearer the poles weigh
+    more, e.g. about 1.30x at 42 deg N relative to 32 deg N.
+
+    The pooled std is the population std of the union:
+    sqrt(sum(w * (std**2 + (mean - pooled_mean)**2)) / sum(w)).
     """
-    layers: int                    # layers matching the query
+    layers: int                    # layers matching the query (any parse status)
+    finished_layers: int           # of those, layers whose parse finished
     band_layers: int               # of those, layers with a metadata row for the band
     min: float | None = None
     max: float | None = None
@@ -190,11 +206,21 @@ class SeriesBandStatistics:
     mean: float | None = None
     std: float | None = None
     mean_std_layers: int = 0       # layers whose mean/std were pooled
-    weighting: str | None = None   # 'pixels', 'equal', or None when nothing was pooled
+    weighting: str | None = None   # 'pixels' (area-normalised), or None when nothing was pooled
+
+
+# Stored instead of a mean or std by tools that did not compute them
+# (ArcGIS Pro writes STATISTICS_MEAN = STATISTICS_STDDEV = -9999).
+PLACEHOLDER_STATISTIC = -9999.0
 
 
 def _finite(value):
     return value is not None and math.isfinite(value)
+
+
+def _usable_mean_std(mean, std):
+    return (_finite(mean) and _finite(std) and std >= 0
+            and mean != PLACEHOLDER_STATISTIC and std != PLACEHOLDER_STATISTIC)
 
 
 def series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, area=None, fc_day=None,
@@ -202,27 +228,32 @@ def series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, a
     """
     ``SeriesBandStatistics`` of ``band`` over ``timeseries_layers(...)``.
 
-    Reads the stored per-layer statistics (RasterLayerBandMetadata) in two
-    queries; no raster data is read.
+    Reads the stored per-layer statistics (RasterLayerBandMetadata) of the
+    layers whose parse finished, in two queries; no raster data is read.
     """
+    finished = RasterLayerParseStatus.FINISHED
     layers = timeseries_layers(datavar, start_date, end_date, area=area, fc_day=fc_day, model=model)
-    n_layers = layers.count()
+    counts = layers.order_by().aggregate(
+        layers=Count('pk'), finished=Count('pk', filter=Q(parsestatus__status=finished)),
+    )
     rows = list(
         RasterLayerBandMetadata.objects.filter(
             rasterlayer_id__in=layers.order_by().values('pk'), band=band,
-        ).values_list('min', 'max', 'mean', 'std', 'hist_values')
+            rasterlayer__parsestatus__status=finished,
+        ).values_list('min', 'max', 'mean', 'std', 'hist_values', 'rasterlayer__parsestatus__tile_levels')
     )
 
     lows = [row[0] for row in rows if _finite(row[0]) and _finite(row[1]) and row[0] <= row[1]]
     highs = [row[1] for row in rows if _finite(row[0]) and _finite(row[1]) and row[0] <= row[1]]
-    pooled = [
-        (mean, std, sum(hist or ()))
-        for _, _, mean, std, hist in rows
-        if _finite(mean) and _finite(std) and std >= 0
-    ]
+    pooled = []
+    for _, _, mean, std, hist, levels in rows:
+        count = sum(hist or ())
+        if _usable_mean_std(mean, std) and count > 0 and levels:
+            pooled.append((mean, std, count * 4.0 ** -max(levels)))
 
     result = {
-        'layers': n_layers,
+        'layers': counts['layers'],
+        'finished_layers': counts['finished'],
         'band_layers': len(rows),
         'minmax_layers': len(lows),
         'min': min(lows) if lows else None,
@@ -230,15 +261,10 @@ def series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, a
         'mean_std_layers': len(pooled),
     }
     if pooled:
-        if all(count > 0 for _, _, count in pooled):
-            weights = [float(count) for _, _, count in pooled]
-            result['weighting'] = 'pixels'
-        else:
-            weights = [1.0] * len(pooled)
-            result['weighting'] = 'equal'
-        total = sum(weights)
-        mean = sum(w * m for w, (m, _, _) in zip(weights, pooled)) / total
-        variance = sum(w * (s * s + (m - mean) ** 2) for w, (m, s, _) in zip(weights, pooled)) / total
+        total = sum(w for _, _, w in pooled)
+        mean = sum(w * m for m, _, w in pooled) / total
+        variance = sum(w * (s * s + (m - mean) ** 2) for m, s, w in pooled) / total
         result['mean'] = mean
         result['std'] = math.sqrt(max(variance, 0.0))
+        result['weighting'] = 'pixels'
     return SeriesBandStatistics(**result)

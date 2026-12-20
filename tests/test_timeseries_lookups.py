@@ -11,7 +11,7 @@ from django.contrib.gis.gdal import GDALRaster
 from django.core.exceptions import ImproperlyConfigured
 from django.test import TestCase
 from django.test.utils import override_settings
-from raster.models import RasterLayer, RasterLayerBandMetadata, RasterTile
+from raster.models import RasterLayer, RasterLayerBandMetadata, RasterLayerParseStatus, RasterTile
 from raster.tiles.const import WEB_MERCATOR_SRID
 from raster.tiles.lookup import get_raster_tile, get_raster_tiles
 from raster.tiles.utils import tile_bounds, tile_scale
@@ -150,8 +150,51 @@ class SeriesBandStatisticsTests(TestCase):
         hist[0] = values.get('count', 0)
         RasterLayerBandMetadata.objects.filter(pk=meta.pk).update(hist_values=hist)
 
-    def layer(self, day, datavar='ndvi'):
-        return MixinLayer.objects.create(name=str(day), datavar=datavar, date=day)
+    def layer(self, day, datavar='ndvi', status=RasterLayerParseStatus.FINISHED, zoom=9):
+        """A layer whose parse ended with ``status``, tiled up to ``zoom``."""
+        layer = MixinLayer.objects.create(name=str(day), datavar=datavar, date=day)
+        RasterLayerParseStatus.objects.filter(rasterlayer_id=layer.pk).update(
+            status=status, tile_levels=list(range(zoom + 1)))
+        return layer
+
+    def summary(self, stats):
+        return (stats.weighting, round(stats.mean, 4), round(stats.std, 4), stats.mean_std_layers)
+
+    def test_layer_without_pixel_counts_is_left_out_of_the_pooling(self):
+        # Review F7 S1: one layer without histogram counts used to switch the
+        # whole series to equal weights.
+        self.band(self.layer(D(2026, 1, 1)), min=0, max=0, mean=0, std=1, count=1000)
+        self.band(self.layer(D(2026, 1, 2)), min=10, max=10, mean=10, std=1, count=1000)
+        self.band(self.layer(D(2026, 1, 3)), min=100, max=100, mean=100, std=1, count=0)
+        stats = series_band_statistics('ndvi')
+        self.assertEqual(self.summary(stats), ('pixels', 5.0, round(math.sqrt(26), 4), 2))
+        # Its min/max still count.
+        self.assertEqual((stats.min, stats.max, stats.minmax_layers), (0, 100, 3))
+
+    def test_only_finished_layers_count(self):
+        # Review F7: a layer still being parsed (statistics stored before its
+        # histogram) or one that failed is left out.
+        self.band(self.layer(D(2026, 1, 1)), min=0, max=10, mean=5, std=2, count=100)
+        self.band(self.layer(D(2026, 1, 2), status=RasterLayerParseStatus.CREATING_TILES),
+                  min=-50, max=50, mean=40, std=9, count=100)
+        self.band(self.layer(D(2026, 1, 3), status=RasterLayerParseStatus.FAILED),
+                  min=-60, max=60, mean=40, std=9, count=100)
+        stats = series_band_statistics('ndvi')
+        self.assertEqual((stats.layers, stats.finished_layers, stats.band_layers), (3, 1, 1))
+        self.assertEqual((stats.min, stats.max, stats.mean, stats.std), (0, 10, 5, 2))
+
+    def test_weights_are_normalised_for_the_histogram_zoom(self):
+        # Review F7 S2: the histogram counts pixels at the layer's highest
+        # zoom level, so the same extent one level up has 4x the pixels.
+        self.band(self.layer(D(2026, 1, 1), zoom=11), min=2, max=2, mean=2, std=0, count=1000)
+        self.band(self.layer(D(2026, 1, 2), zoom=12), min=4, max=4, mean=4, std=0, count=4000)
+        self.assertEqual(self.summary(series_band_statistics('ndvi')), ('pixels', 3.0, 1.0, 2))
+
+    def test_minus_9999_mean_is_a_placeholder(self):
+        # Review F9: a -9999 mean with a valid std is a placeholder too.
+        self.band(self.layer(D(2026, 1, 1)), min=0, max=10, mean=5, std=2, count=100)
+        self.band(self.layer(D(2026, 1, 2)), min=0, max=10, mean=-9999, std=0, count=100)
+        self.assertEqual(self.summary(series_band_statistics('ndvi')), ('pixels', 5.0, 2.0, 1))
 
     def test_pooled_statistics_match_numpy_on_the_union(self):
         rng = numpy.random.default_rng(7)
@@ -182,13 +225,10 @@ class SeriesBandStatisticsTests(TestCase):
         self.assertAlmostEqual(stats.std, math.sqrt(17.6875))
         self.assertEqual(stats.weighting, 'pixels')
 
-    def test_equal_weights_without_histogram_counts(self):
-        self.band(self.layer(D(2026, 1, 1)), min=0, max=10, mean=5, std=2, count=100)
-        self.band(self.layer(D(2026, 1, 2)), min=0, max=20, mean=10, std=4, count=0)
+    def test_no_weighting_without_pixel_counts(self):
+        self.band(self.layer(D(2026, 1, 1)), min=0, max=10, mean=5, std=2, count=0)
         stats = series_band_statistics('ndvi')
-        self.assertEqual(stats.weighting, 'equal')
-        self.assertAlmostEqual(stats.mean, 7.5)
-        self.assertAlmostEqual(stats.std, math.sqrt((4 + 16) / 2 + 6.25))
+        self.assertEqual((stats.min, stats.max, stats.mean, stats.std, stats.weighting), (0, 10, None, None, None))
 
     def test_date_range_band_and_empty(self):
         self.band(self.layer(D(2026, 1, 1)), min=0, max=10, mean=5, std=2, count=100)
@@ -273,6 +313,23 @@ class GetRasterTilesTests(TestCase):
             self.assertEqual(get_raster_tiles([], 5, 9, 13), {})
         with self.assertRaises(ValueError):
             get_raster_tiles([self.layers[0].id], 5, -1, 13)
+
+    def test_zoom_cap(self):
+        # Review F6: zoom levels above 31 do not fit the integer tile columns;
+        # refuse them before building a query with one term per zoom level.
+        layer_id = self.layers[0].id
+        for lookup in (lambda z: get_raster_tiles([layer_id], z, 0, 0), lambda z: get_raster_tile(layer_id, z, 0, 0)):
+            with self.assertNumQueries(0):
+                with self.assertRaisesMessage(ValueError, 'Zoom levels above 31 are not supported.'):
+                    lookup(32)
+            lookup(31)
+
+    def test_string_ids_are_refused(self):
+        # Review F6: '12' would silently become layers 1 and 2.
+        with self.assertRaises(TypeError):
+            get_raster_tiles(str(self.layers[0].id), 5, 9, 13)
+        with self.assertRaises(TypeError):
+            get_raster_tiles(b'12', 5, 9, 13)
 
     def test_zoom_zero(self):
         layer = self.layers[4]

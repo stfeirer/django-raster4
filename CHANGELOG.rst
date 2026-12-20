@@ -9,12 +9,12 @@ unreleased
   previously had their histogram flattened into a handful of buckets, or into
   a single bucket for narrow ranges. Affects newly parsed layers only;
   re-parse existing ones to rebuild their histograms.
-* Added ``raster.apps.RasterConfig`` pinning ``default_auto_field`` to
-  ``AutoField``. Without it a project set to ``BigAutoField`` (the
-  ``startproject`` default since Django 3.2) makes ``makemigrations`` try to
-  write ``AlterField`` migrations for eight django-raster models into the
-  installed package. No schema change: ``AutoField`` is what the existing
-  migrations already create.
+* Added ``raster.apps.RasterConfig`` pinning ``default_auto_field``, so a
+  project's ``DEFAULT_AUTO_FIELD`` no longer makes ``makemigrations`` write
+  ``AlterField`` migrations for eight django-raster models into the installed
+  package. Master (8ecac08) pinned ``AutoField``, with no schema change; the
+  ``timeseries`` branch pins ``BigAutoField`` and adds migration 0040 (see
+  below).
 
 0.1.0.dev0 (branch ``timeseries``)
 ----------------------------------
@@ -29,28 +29,44 @@ Time-series core (see ``docs/timeseries.rst``):
 * NEW: setting ``RASTER_TIMESERIES_MODEL`` and ``raster.timeseries``:
   ``get_timeseries_model()``, ``timeseries_layers()``, ``available_dates()``,
   ``available_fc_days()``, ``latest_date()`` and
-  ``series_band_statistics()`` (min/max and pooled mean/std of a band over a
-  series, skipping stored placeholders).
+  ``series_band_statistics()`` (min/max and pooled mean/std of a band over
+  the series' finished layers, weighted by Web Mercator area; -9999
+  placeholders and missing values are skipped for mean/std).
 * NEW: ``raster.tiles.lookup.get_raster_tiles()``: the tiles of many layers
   at one z/x/y in one query, with the same lower-zoom fallback as
-  ``get_raster_tile()``.
+  ``get_raster_tile()``. Both refuse zoom levels above 31 (ValueError); the
+  TMS/algebra views answer such requests with an empty tile, as before.
 * BEHAVIOUR: saving a ``RasterLayer`` subclass (multi-table or proxy) now
   parses it, and a data change resets it, as for ``RasterLayer``; before,
   the receivers fired for ``RasterLayer`` only and subclasses had to connect
-  copies. Projects with such copies get one parse per save, not two. Set
-  ``RASTER_SUBCLASS_SIGNALS = False`` for the old behaviour. The receivers
-  are now connected without a sender (they check ``issubclass``), and the
-  fields that trigger a reset are exported as ``raster.models.RESET_ON_FIELDS``.
-* BEHAVIOUR: with ``RASTER_USE_CELERY``, ``raster.tasks.parse()`` does not
-  queue a layer whose parse is queued and not yet started (status UNPARSED,
-  last log line "Parse task queued..."); ``parse(id, force=True)`` queues it
-  anyway.
+  copies. Projects whose copies check the parse status first (as
+  django-nginx's and django-raster-timeseries' do) get one parse per save,
+  not two. Set ``RASTER_SUBCLASS_SIGNALS = False`` for the old behaviour.
+  The ``RasterLayer`` receivers are connected as before (``sender=RasterLayer``),
+  so ``post_save.disconnect(parse_raster_layer_if_status_is_unparsed,
+  sender=RasterLayer)`` still works; subclasses have their own receivers
+  (dispatch_uid ``raster.models.SUBCLASS_PRE_SAVE_UID`` /
+  ``SUBCLASS_POST_SAVE_UID``). The fields that trigger a reset are exported
+  as ``raster.models.RESET_ON_FIELDS``. A subclass row without a parse
+  status (saved while the receivers ignored it) is reset and parsed on its
+  next data change instead of failing.
+* BEHAVIOUR: with ``RASTER_USE_CELERY``, ``raster.tasks.parse()`` sends its
+  tasks when the current transaction commits (``transaction.on_commit``), so
+  a worker never starts on a layer it cannot see yet; ``TestCase`` tests
+  that need the tasks to run use ``captureOnCommitCallbacks(execute=True)``.
+  It also does not queue a layer that has a parse queued since its last
+  reset and not ended (status UNPARSED and a "Parse task queued..." line in
+  the log), whether or not a worker started it; it logs a WARNING instead.
+  A lost task is re-queued with the admin action "Reparse" or
+  ``parse(id, force=True)``. Before, a re-save re-queued it.
 * Fixed: band mean and std were read from statistics stored in the source
   file. GeoTIFFs written by ArcGIS Pro store ``STATISTICS_MEAN =
   STATISTICS_STDDEV = -9999`` ("not computed"), and those placeholders were
   saved as the layer's statistics (6,355 of 6,368 band rows on one
   production database). The parser now computes min/max/mean/std from the
-  pixels. Re-parse layers to replace stored placeholders.
+  pixels; for a band without valid pixels, where GDAL cannot, it keeps the
+  statistics the file stores, as before (the layer parses with no tiles).
+  Re-parse layers to replace stored placeholders.
 
 Packaging and compatibility:
 
@@ -63,6 +79,14 @@ Packaging and compatibility:
   site-packages for projects using ``BigAutoField`` with earlier versions, so
   databases that already applied it see nothing to migrate; others get the
   column change on ``migrate``. ``RasterTile.rid`` is unchanged.
+  On a database that has not applied it, the migration rewrites
+  ``raster_rastertile`` (its ``rasterlayer_id`` column becomes ``bigint``),
+  including the out-of-line raster data, under an ACCESS EXCLUSIVE lock in
+  one transaction: plan downtime and free disk space at least the table's
+  size. The alternative is ``migrate raster 0040 --fake``, which keeps the
+  32-bit columns (fine while ids stay below 2**31). See
+  ``docs/installation.rst`` ("Upgrading to migration 0040") for how to tell
+  which case applies, including the "Conflicting migrations" case.
 * Packaging moved from ``setup.py`` to ``pyproject.toml``. Requires Python
   >= 3.11 and Django >= 5.2.20, < 6.2 (5.2 LTS, 6.0, 6.1); Django 4.2 and 5.1
   (both past end of support) and Python 3.10 (past end of life, and dropped

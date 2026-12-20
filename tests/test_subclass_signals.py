@@ -14,10 +14,14 @@ import tempfile
 from unittest import mock, skipUnless
 
 from django.core.files import File
-from django.test import SimpleTestCase, TransactionTestCase
+from django.db import transaction
+from django.db.models.signals import post_save, pre_save
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import override_settings
+from raster import models as raster_models
 from raster import tasks
 from raster.models import RasterLayer, RasterLayerMetadata, RasterLayerParseStatus, RasterLayerReprojected, RasterTile
+from raster.tiles.parser import RasterLayerParser
 from tests.nginxapp.models import CopiesLayer, PlainSubclassLayer, ProxyLayer
 
 HAS_CELERY = importlib.util.find_spec('celery') is not None
@@ -66,6 +70,18 @@ class SubclassWithoutOwnReceiversTests(SubclassSignalTestCase):
         self.assertParsedOnce(layer)  # the reset emptied the log
         tile = RasterTile.objects.filter(rasterlayer_id=layer.pk).first()
         self.assertEqual(tile.rast.bands[0].nodata_value, 200)
+
+    def test_data_change_on_subclass_without_parse_status(self):
+        # Review F5: a row saved while the receivers ignored it (setting off,
+        # bulk_create, a crash before post_save) has no parse status; a later
+        # data change must not fail in pre_save.
+        with self.settings(RASTER_SUBCLASS_SIGNALS=False):
+            layer = self.create(PlainSubclassLayer)
+        layer = PlainSubclassLayer.objects.get(pk=layer.pk)
+        layer.nodata = 200
+        with self.settings(MEDIA_ROOT=self.media_root):
+            layer.save()
+        self.assertParsedOnce(layer)
 
     def test_setting_off_restores_the_old_behaviour(self):
         with self.settings(RASTER_SUBCLASS_SIGNALS=False):
@@ -149,6 +165,128 @@ class QueuedParseTests(SubclassSignalTestCase):
             layer.save()
         self.assertEqual(self.delay.call_count, 2)
 
+    @staticmethod
+    def worker_starts(rasterlayer_id, zoom_range):
+        # A worker picks the task up and logs its first step; the status
+        # stays UNPARSED until it reprojects or tiles.
+        RasterLayerParser(rasterlayer_id).log('Clearing all existing tiles.')
+
+    def test_a_started_worker_is_not_queued_again(self):
+        # Review F3: a save (or a project's copy of the receiver) while a
+        # worker runs must not queue a second parse of the layer.
+        self.delay.side_effect = self.worker_starts
+        self.create(CopiesLayer)
+        copies = self.delay.call_count
+        layer = self.create(PlainSubclassLayer)
+        with self.settings(MEDIA_ROOT=self.media_root):
+            PlainSubclassLayer.objects.get(pk=layer.pk).save()
+        resave = self.delay.call_count - copies
+        tasks.parse(layer.pk)
+        lost = self.delay.call_count - copies - resave
+        self.assertEqual((copies, resave, lost), (1, 1, 0))
+        tasks.parse(layer.pk, force=True)
+        self.assertEqual(self.delay.call_count, 3)
+
+    def test_skipped_requeue_is_logged_with_the_way_out(self):
+        # Review F4: a re-save of a layer whose queued parse never ran does
+        # not queue it again; the log says how to.
+        layer = self.create(RasterLayer)
+        with self.assertLogs('raster.tasks', level='WARNING') as logs:
+            with self.settings(MEDIA_ROOT=self.media_root):
+                RasterLayer.objects.get(pk=layer.pk).save()
+        resave = self.delay.call_count
+        layer = RasterLayer.objects.get(pk=layer.pk)
+        layer.parsestatus.reset()
+        with self.settings(MEDIA_ROOT=self.media_root):
+            layer.save()
+        self.assertEqual((resave, self.delay.call_count), (1, 2))
+        self.assertIn('Reparse', logs.output[0])
+        self.assertIn('force=True', logs.output[0])
+
+    def test_tasks_are_sent_after_commit(self):
+        # Review F4: queued inside a transaction (an admin save), the task
+        # must not reach a worker before the layer row is committed.
+        with transaction.atomic():
+            layer = self.create(PlainSubclassLayer)
+            self.assertEqual(self.delay.call_count, 0)
+        self.assertEqual(self.delay.call_count, 1)
+        self.assertIn(tasks.QUEUED_SINGLE_TASK_MESSAGE, self.status(layer).log)
+
+    def test_no_task_after_rollback(self):
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                self.create(PlainSubclassLayer)
+                raise RuntimeError('rolled back')
+        self.assertEqual(self.delay.call_count, 0)
+
+
+@skipUnless(HAS_CELERY, 'celery (the "celery" extra) is not installed')
+@override_settings(RASTER_USE_CELERY=True, RASTER_PARSE_SINGLE_TASK=False)
+class QueuedChainParseTests(SubclassSignalTestCase):
+
+    def test_chain_is_sent_after_commit_and_once(self):
+        # The chain is clear_tiles.si(...) | ... | send_success_signal.si(...);
+        # a mock that returns itself from `|` stands in for the whole chain.
+        chain = mock.MagicMock()
+        chain.__or__.return_value = chain
+        with mock.patch.object(tasks.clear_tiles, 'si', return_value=chain):
+            with transaction.atomic():
+                layer = self.create(CopiesLayer)
+                self.assertEqual(chain.apply_async.call_count, 0)
+            self.assertEqual(chain.apply_async.call_count, 1)
+            with self.settings(MEDIA_ROOT=self.media_root):
+                CopiesLayer.objects.get(pk=layer.pk).save()
+            self.assertEqual(chain.apply_async.call_count, 1)
+        self.assertEqual(self.status(layer).log.count(tasks.QUEUED_MESSAGE), 1)
+
+
+@skipUnless(HAS_CELERY, 'celery (the "celery" extra) is not installed')
+@override_settings(RASTER_USE_CELERY=True, RASTER_PARSE_SINGLE_TASK=True, RASTER_TILESIZE=100)
+class QueuedParseInTestCaseTests(TestCase):
+    """A TestCase never commits: run the queued tasks with captureOnCommitCallbacks."""
+
+    def test_capture_on_commit_callbacks(self):
+        media_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, media_root)
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'raster.tif.zip')
+        with mock.patch.object(tasks.all_in_one, 'delay') as delay:
+            with self.captureOnCommitCallbacks(execute=True) as callbacks:
+                with open(path, 'rb') as source, self.settings(MEDIA_ROOT=media_root):
+                    RasterLayer.objects.create(name='queued', rasterfile=File(source, name='raster.tif.zip'))
+                self.assertEqual(delay.call_count, 0)
+        self.assertEqual((len(callbacks), delay.call_count), (1, 1))
+
+
+class DisconnectTests(SubclassSignalTestCase):
+    """Review F8: the documented ways to switch the receivers off."""
+
+    def disconnect(self, signal, receiver, **kwargs):
+        self.assertTrue(signal.disconnect(receiver, **kwargs))
+        self.addCleanup(signal.connect, receiver, **kwargs)
+
+    def test_old_style_disconnect_for_raster_layer(self):
+        self.disconnect(post_save, raster_models.parse_raster_layer_if_status_is_unparsed, sender=RasterLayer)
+        self.disconnect(pre_save, raster_models.reset_parse_log_if_data_changed, sender=RasterLayer)
+        layer = self.create(RasterLayer)
+        self.assertFalse(RasterLayerParseStatus.objects.filter(rasterlayer_id=layer.pk).exists())
+        # Subclasses have their own receivers and are still parsed once.
+        self.assertParsedOnce(self.create(PlainSubclassLayer))
+
+    def test_disconnect_subclass_receivers_by_dispatch_uid(self):
+        for signal, uid in ((pre_save, raster_models.SUBCLASS_PRE_SAVE_UID),
+                            (post_save, raster_models.SUBCLASS_POST_SAVE_UID)):
+            self.assertTrue(signal.disconnect(dispatch_uid=uid))
+        self.addCleanup(pre_save.connect, raster_models.reset_parse_log_if_subclass_data_changed,
+                        dispatch_uid=raster_models.SUBCLASS_PRE_SAVE_UID)
+        self.addCleanup(post_save.connect, raster_models.parse_subclass_layer_if_status_is_unparsed,
+                        dispatch_uid=raster_models.SUBCLASS_POST_SAVE_UID)
+        layer = self.create(PlainSubclassLayer)
+        self.assertFalse(RasterLayerParseStatus.objects.filter(rasterlayer_id=layer.pk).exists())
+        self.assertParsedOnce(self.create(RasterLayer))
+
+    def test_raster_layer_is_parsed_once(self):
+        self.assertParsedOnce(self.create(RasterLayer))
+
 
 class ParseIsQueuedTests(SimpleTestCase):
 
@@ -160,9 +298,10 @@ class ParseIsQueuedTests(SimpleTestCase):
         for message in (tasks.QUEUED_MESSAGE, tasks.QUEUED_SINGLE_TASK_MESSAGE):
             queued = '[2026-12-19 10:00:00] Started parsing raster.\n[2026-12-19 10:00:00] ' + message
             self.assertTrue(tasks.parse_is_queued(self.status(unparsed, queued)))
-            # A worker started (it logged a line), or the parse ended.
-            self.assertFalse(tasks.parse_is_queued(
+            # A worker started (it logged a line): still queued (review F3).
+            self.assertTrue(tasks.parse_is_queued(
                 self.status(unparsed, queued + '\n[2026-12-19 10:00:01] Clearing all existing tiles.')))
+            # The parse ended.
             self.assertFalse(tasks.parse_is_queued(self.status(RasterLayerParseStatus.FINISHED, queued)))
         self.assertFalse(tasks.parse_is_queued(self.status(unparsed, '')))
         self.assertFalse(tasks.parse_is_queued(self.status(unparsed, '[2026-12-19 10:00:00] Started parsing raster.')))
