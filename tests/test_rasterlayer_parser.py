@@ -1,7 +1,11 @@
+import importlib.util
 import os
+import tempfile
+import zipfile
 from shutil import copyfile
+from unittest import mock, skipUnless
 
-import mock
+import numpy
 
 from django.contrib.gis.gdal import GDALRaster
 from django.core.files import File
@@ -12,12 +16,14 @@ from raster.tasks import parse
 from raster.tiles.const import WEB_MERCATOR_SRID
 from tests.raster_testcase import RasterTestCase
 
+HAS_BOTO3 = importlib.util.find_spec('boto3') is not None
+HAS_CELERY = importlib.util.find_spec('celery') is not None
+
 
 def mock_download_file(*args, **kwargs):
     copyfile(kwargs['Key'], kwargs['Filename'])
 
 
-@mock.patch('boto3.s3.inject.download_file', mock_download_file)
 @override_settings(RASTER_TILESIZE=100)
 class RasterLayerParserTests(RasterTestCase):
 
@@ -108,7 +114,11 @@ class RasterLayerParserTests(RasterTestCase):
             self.rasterlayer.save()
             self.assertEqual(self.rasterlayer.rastertile_set.count(), 9 + 4 + 6 * 1)
 
+    @skipUnless(HAS_BOTO3, 'boto3 (the "s3" extra) is not installed')
     def test_parse_with_s3_source_url(self):
+        patcher = mock.patch('boto3.s3.inject.download_file', mock_download_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.rasterlayer.rastertile_set.all().delete()
         self.rasterlayer.source_url = 's3://rasterbucket/' + os.path.join(self.pwd, 'raster.tif.zip')
         self.rasterlayer.save()
@@ -165,7 +175,55 @@ class RasterLayerParserWithoutCeleryTests(RasterTestCase):
     def test_raster_layer_parsing_without_celery(self):
         self.assertEqual(self.rasterlayer.rastertile_set.count(), 9 + 4 + 6 * 1)
 
+    def _stored_reprojected_band(self, layer):
+        """Unzip the layer's stored reprojected copy and return its band 0."""
+        layer = RasterLayer.objects.get(id=layer.id)
+        tmpdir = tempfile.mkdtemp()
+        with self.settings(MEDIA_ROOT=self.media_root):
+            with zipfile.ZipFile(layer.reprojected.rasterfile.path) as zf:
+                zf.extractall(tmpdir)
+                name = zf.namelist()[0]
+        return GDALRaster(os.path.join(tmpdir, name)).bands[0]
 
+    def test_stored_reprojected_copy_has_pixel_data(self):
+        # The stored copy must hold the same pixels as a fresh reprojection
+        # of the source (EPSG:3086, values 0-9, nodata 255), not only nodata.
+        tmpdir = tempfile.mkdtemp()
+        with zipfile.ZipFile(os.path.join(self.pwd, 'raster.tif.zip')) as zf:
+            zf.extractall(tmpdir)
+            source = GDALRaster(os.path.join(tmpdir, zf.namelist()[0]))
+        expected = source.transform(WEB_MERCATOR_SRID, driver='MEM').bands[0]
+
+        stored = self._stored_reprojected_band(self.rasterlayer)
+        stored_data = stored.data()
+        valid = stored_data != stored.nodata_value
+        self.assertEqual(stored.nodata_value, 255)
+        self.assertGreater(int(valid.sum()), 0)
+        self.assertEqual(stored_data.shape, expected.data().shape)
+        numpy.testing.assert_array_equal(stored_data, expected.data())
+
+    def test_reparse_from_stored_reprojected_copy(self):
+        # A re-parse without a data change reads the stored reprojected copy
+        # instead of the source file; it must give the same tiles.
+        layer = RasterLayer.objects.get(id=self.rasterlayer.id)
+        before = {
+            (t.tilez, t.tilex, t.tiley): t.rast.bands[0].data().tolist()
+            for t in layer.rastertile_set.all()
+        }
+        self.assertEqual(len(before), 9 + 4 + 6 * 1)
+        with self.settings(MEDIA_ROOT=self.media_root):
+            layer.parsestatus.reset()
+            layer.save()
+        layer.parsestatus.refresh_from_db()
+        self.assertEqual(layer.parsestatus.status, layer.parsestatus.FINISHED)
+        after = {
+            (t.tilez, t.tilex, t.tiley): t.rast.bands[0].data().tolist()
+            for t in layer.rastertile_set.all()
+        }
+        self.assertEqual(after, before)
+
+
+@skipUnless(HAS_CELERY, 'celery (the "celery" extra) is not installed')
 @override_settings(RASTER_TILESIZE=100, RASTER_PARSE_SINGLE_TASK=True)
 class RasterLayerParserSingleTaskTests(RasterTestCase):
 

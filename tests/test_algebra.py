@@ -1,8 +1,8 @@
 import os
+from urllib.parse import quote as urlquote
 
 from django.contrib.gis.gdal import GDAL_VERSION, GDALRaster
 from django.test import TestCase
-from django.utils.http import urlquote
 from raster.algebra.const import BAND_INDEX_SEPARATOR
 from raster.algebra.parser import RasterAlgebraParser
 from tests.raster_testcase import RasterTestCase
@@ -153,10 +153,18 @@ class RasterAlgebraViewTests(RasterTestCase):
         response = self.client.get(url)
         self.assertEqual(response['Content-type'], 'image/tiff')
         self.assertEqual(response.status_code, 200)
-        # Skip binary comparison on travis. The binary version of the output
-        # files depends on the environment.
-        if 'TRAVIS' not in os.environ:
-            self.assertIsExpectedTile(response.content, 'test_algebra_rgb', frmt='tif')
+        # Compare the decoded rasters, not the file bytes: GDAL versions lay
+        # out the TIFF differently (GDAL 3.6 and 3.10 both differ from the
+        # stored file) while the pixels and georeferencing are the same.
+        with open(os.path.join(self.pwd, 'expected_tiles', 'test_algebra_rgb.tif'), 'rb') as f:
+            expected = GDALRaster(f.read())
+        result = GDALRaster(bytes(response.content))
+        self.assertEqual(result.srid, expected.srid)
+        self.assertEqual(result.geotransform, expected.geotransform)
+        self.assertEqual(len(result.bands), len(expected.bands))
+        for got, exp in zip(result.bands, expected.bands):
+            self.assertEqual(got.datatype(), exp.datatype())
+            self.assertEqual(got.data().tolist(), exp.data().tolist())
 
     def test_pixel_request(self):
         response = self.client.get(self.pixel_url + '?layers=x={0}&formula=x'.format(self.rasterlayer.id))

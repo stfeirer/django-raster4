@@ -1,0 +1,124 @@
+# Test matrix for django-raster4.
+#
+#   docker compose -f docker-compose.test.yml build <cell>
+#   docker compose -f docker-compose.test.yml run --rm <cell>
+#
+# Cells:
+#   prodlike  Python 3.12.8 / Django 5.1.3 / GDAL 3.6.2 -- the production stack
+#   current   Python 3.14   / Django 5.2 LTS / GDAL 3.10
+#   dj6       Python 3.14   / Django 6.0     / GDAL 3.10
+#   min       Python 3.10   / Django 4.2 LTS / GDAL 3.6.2, lowest declared
+#             dependency versions
+#   core      as `current`, but without the optional extras (no celery, no
+#             boto3): parsing runs synchronously
+#
+# Every cell builds a wheel from the tree mounted at /src (default: this
+# repository; set RASTER_SRC to test another checkout), installs it, runs the
+# suite twice (normal, then with DeprecationWarning/FutureWarning as errors)
+# and checks `makemigrations raster --check`. Set STRICT=0 to skip the strict
+# run. The last line of the output is a one-line summary.
+#
+# The cells share one PostGIS server but each uses its own database name, so
+# they can run one after another without touching each other's data.
+
+x-cell: &cell
+  depends_on:
+    db:
+      condition: service_healthy
+  volumes:
+    - ${RASTER_SRC:-.}:/src:ro
+    - ./docker/test:/harness:ro
+  command: ["sh", "/harness/run-tests.sh"]
+
+x-db-env: &db-env
+  DB_HOST: db
+  DB_USER: postgres
+  DB_PASSWORD: postgres
+  DB_PORT: "5432"
+  DJANGO_SETTINGS_MODULE: tests.testproj.settings
+  STRICT: ${STRICT:-1}
+
+services:
+  db:
+    # Production runs PostgreSQL 16.
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: raster
+    volumes:
+      - ./docker/test/initdb/20_postgis_raster.sql:/docker-entrypoint-initdb.d/20_postgis_raster.sql:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d raster"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  prodlike:
+    <<: *cell
+    image: django-raster4-test:prodlike
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+      args:
+        PYTHON_IMAGE: python:3.12.8-slim-bookworm
+        CELL: prodlike
+    environment:
+      <<: *db-env
+      DB_NAME: raster_prodlike
+
+  current:
+    <<: *cell
+    image: django-raster4-test:current
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+      args:
+        PYTHON_IMAGE: python:3.14-slim-trixie
+        CELL: current
+    environment:
+      <<: *db-env
+      DB_NAME: raster_current
+
+  dj6:
+    <<: *cell
+    image: django-raster4-test:dj6
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+      args:
+        PYTHON_IMAGE: python:3.14-slim-trixie
+        CELL: dj6
+    environment:
+      <<: *db-env
+      DB_NAME: raster_dj6
+
+  min:
+    <<: *cell
+    image: django-raster4-test:min
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+      args:
+        PYTHON_IMAGE: python:3.10-slim-bookworm
+        CELL: min
+    environment:
+      <<: *db-env
+      DB_NAME: raster_min
+
+  core:
+    <<: *cell
+    image: django-raster4-test:core
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+      args:
+        PYTHON_IMAGE: python:3.14-slim-trixie
+        CELL: core
+    environment:
+      <<: *db-env
+      DB_NAME: raster_core
+      RASTER_USE_CELERY: "0"
+      EXPECT_NO_EXTRAS: "1"

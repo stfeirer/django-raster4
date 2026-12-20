@@ -7,12 +7,12 @@ import zipfile
 from urllib.parse import urlparse
 from urllib.request import urlretrieve
 
-import boto3
 import numpy
 
 from django.conf import settings
 from django.contrib.gis.gdal import GDALRaster, OGRGeometry
 from django.contrib.gis.gdal.error import GDALException
+from django.core.exceptions import ImproperlyConfigured
 from django.core.files import File
 from django.dispatch import Signal
 from raster.exceptions import RasterException
@@ -88,6 +88,14 @@ class RasterLayerParser(object):
                 filepath = os.path.join(self.tmpdir, filename)
                 urlretrieve(self.rasterlayer.source_url, filepath)
             elif url.startswith('s3'):
+                # boto3 is optional (the ``s3`` extra).
+                try:
+                    import boto3
+                except ImportError:
+                    raise ImproperlyConfigured(
+                        'Reading s3:// source urls needs boto3. Install it with '
+                        '`pip install "django-raster4[s3]"`.'
+                    )
                 # Get the bucket name and file key, assuming the following url
                 # strucure: s3://BUCKET_NAME/BUCKET_KEY
                 bucket_name = url.split('s3://')[1].split('/')[0]
@@ -202,6 +210,13 @@ class RasterLayerParser(object):
 
         # Compress reprojected raster file and store it
         if self.rasterlayer.store_reprojected:
+            # Write all pixel data to the file before copying it. The flush
+            # inside GDALRaster.warp() is not enough: with GDAL 3.6 and 3.10
+            # the freshly created GeoTIFF still had no pixel data on disk at
+            # this point, so the stored copy was all nodata, and every parse
+            # that reused it (celery zoom-level tasks, re-parses) created no
+            # tiles.
+            self.dataset._flush()
             dest = tempfile.NamedTemporaryFile(dir=self.tmpdir, suffix='.zip', delete=False)
             dest.close()
             dest_zip = zipfile.ZipFile(dest.name, 'w', allowZip64=True)

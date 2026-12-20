@@ -3,9 +3,16 @@ import operator
 from functools import reduce
 
 import numpy
-from pyparsing import Forward, Keyword, Literal, Optional, Regex, Word, ZeroOrMore, alphanums, delimitedList, oneOf
+from pyparsing import Forward, Keyword, Literal, Optional, Regex, Word, ZeroOrMore, alphanums, one_of
 
 from django.contrib.gis.gdal import GDALRaster
+
+# pyparsing 3.3 deprecates the camelCase names (and delimited_list); the
+# snake_case names exist since 3.0, DelimitedList since 3.1.
+try:
+    from pyparsing import DelimitedList
+except ImportError:  # pyparsing < 3.1
+    from pyparsing import delimited_list as DelimitedList
 from raster.algebra import const
 from raster.exceptions import RasterAlgebraException
 
@@ -59,9 +66,9 @@ class FormulaParser(object):
         _false = Keyword(const.FALSE)
 
         # Prepare operator expressions
-        addop = oneOf(const.ADDOP)
-        multop = oneOf(const.MULTOP)
-        powop = oneOf(const.POWOP)
+        addop = one_of(const.ADDOP)
+        multop = one_of(const.MULTOP)
+        powop = one_of(const.POWOP)
         unary = reduce(operator.add, (Optional(x) for x in const.UNOP))
 
         # Expression for floating point numbers, allowing for scientific notation.
@@ -69,7 +76,7 @@ class FormulaParser(object):
 
         # Variables are alphanumeric strings that represent keys in the input
         # data dictionary.
-        variable = delimitedList(Word(alphanums), delim=const.VARIABLE_NAME_SEPARATOR, combine=True)
+        variable = DelimitedList(Word(alphanums), delim=const.VARIABLE_NAME_SEPARATOR, combine=True)
 
         # Functional calls
         function = Word(alphanums) + lpar + self.bnf + rpar
@@ -83,17 +90,17 @@ class FormulaParser(object):
 
         # In atoms, pi and e need to be before the letters for it to be found
         atom = (
-            unary + atom_core.setParseAction(self.push_first) | atom_subelement
-        ).setParseAction(self.push_unary_operator)
+            unary + atom_core.set_parse_action(self.push_first) | atom_subelement
+        ).set_parse_action(self.push_unary_operator)
 
         # By defining exponentiation as "atom [ ^ factor ]..." instead of
         # "atom [ ^ atom ]...", we get right-to-left exponents, instead of
         # left-to-right that is, 2^3^2 = 2^(3^2), not (2^3)^2.
         factor = Forward()
-        factor << atom + ZeroOrMore((powop + factor).setParseAction(self.push_first))
+        factor << atom + ZeroOrMore((powop + factor).set_parse_action(self.push_first))
 
-        term = factor + ZeroOrMore((multop + factor).setParseAction(self.push_first))
-        self.bnf << term + ZeroOrMore((addop + term).setParseAction(self.push_first))
+        term = factor + ZeroOrMore((multop + factor).set_parse_action(self.push_first))
+        self.bnf << term + ZeroOrMore((addop + term).set_parse_action(self.push_first))
 
     def push_first(self, strg, loc, toks):
         self.expr_stack.append(toks[0])
@@ -150,7 +157,9 @@ class FormulaParser(object):
         if numpy.ma.is_masked(data):
             return data.mask
         # If there is no mask, all values are not null
-        return numpy.zeros(data.shape, dtype=numpy.bool)
+        # numpy.bool_ rather than numpy.bool: the latter does not exist in
+        # numpy 1.24 - 1.26 (removed in 1.24, re-added in 2.0).
+        return numpy.zeros(data.shape, dtype=numpy.bool_)
 
     def set_formula(self, formula):
         """
@@ -196,7 +205,7 @@ class FormulaParser(object):
         self.expr_stack = []
 
         # Populate the expression stack
-        self.bnf.parseString(self.formula)
+        self.bnf.parse_string(self.formula)
 
         # Evaluate stack on data
         return self.evaluate_stack(self.expr_stack)

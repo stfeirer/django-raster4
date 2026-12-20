@@ -8,27 +8,27 @@ class RasterConfig(AppConfig):
     Pins the primary-key type for this app's models.
 
     Without this, the consuming project's ``DEFAULT_AUTO_FIELD`` applies to
-    django-raster's models. Eight of them declare no explicit primary key, and
-    their migrations create ``id`` as an ``AutoField`` -- so a project set to
-    ``BigAutoField`` (which is what ``django-admin startproject`` has generated
-    since Django 3.2, and therefore what most projects have) sees a permanent
-    mismatch. ``makemigrations`` then tries to write an ``AlterField`` for
-    every one of those models *into the installed package*, inside
-    site-packages, where it will be lost on the next upgrade and cannot be
-    applied by the project's own migration history.
+    django-raster's models. Eight of them declare no explicit primary key, so
+    a project whose setting differs from what the app's migrations create
+    sees a permanent mismatch: ``makemigrations`` then tries to write an
+    ``AlterField`` for every one of those models *into the installed
+    package*, inside site-packages, where it is lost on the next upgrade.
+    Declaring it here makes the app's primary keys independent of the
+    project setting, which is what a reusable app should do.
 
-    Declaring it here makes the app's primary keys independent of the project
-    setting, which is what a reusable app should do. It changes nothing about
-    the schema: ``AutoField`` is what the existing migrations already create.
+    The value is ``BigAutoField`` because migration
+    ``0040_alter_legend_id_alter_legendentry_id_and_more`` turns those eight
+    ``id`` columns into ``bigint``. That migration is a verbatim copy of the
+    one that installations using ``BigAutoField`` (the ``startproject``
+    default since Django 3.2) already generated inside site-packages and
+    applied under exactly this name, so their recorded migration history
+    matches this package and their own migrations can keep depending on it.
 
-    Projects that genuinely want 64-bit primary keys on these tables should
-    subclass this config and migrate deliberately, rather than inheriting the
-    change by accident from a project-wide default.
+    ``RasterTile.rid`` keeps its explicit ``AutoField``.
     """
 
     name = 'raster'
     verbose_name = 'Raster'
 
-    # NOT BigAutoField -- see above. This must match what
-    # raster/migrations/0001_initial.py already created.
-    default_auto_field = 'django.db.models.AutoField'
+    # Must match raster/migrations/0040_alter_legend_id_alter_legendentry_id_and_more.py.
+    default_auto_field = 'django.db.models.BigAutoField'

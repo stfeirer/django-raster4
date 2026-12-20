@@ -1,0 +1,13 @@
+# Newest supported stack: latest Django 5.2 LTS and latest releases of the rest.
+Django>=5.2,<5.3
+numpy
+Pillow
+pyparsing
+django-colorful
+celery
+boto3
+psycopg2-binary
+# test / build tooling
+mock
+setuptools>=77
+wheel

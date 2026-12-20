@@ -16,6 +16,43 @@ unreleased
   installed package. No schema change: ``AutoField`` is what the existing
   migrations already create.
 
+0.1.0.dev0 (branch ``timeseries``)
+----------------------------------
+Packaging and compatibility; no new features.
+
+* MIGRATION: new ``raster.0040_alter_legend_id_alter_legendentry_id_and_more``
+  turns the ``id`` of Legend, LegendEntry, LegendSemantics, RasterLayer,
+  RasterLayerBandMetadata, RasterLayerMetadata, RasterLayerParseStatus and
+  RasterLayerReprojected (and the foreign keys to them) into ``bigint``, and
+  ``RasterConfig.default_auto_field`` is now ``BigAutoField``. The file is a
+  verbatim copy of the 0040 that ``makemigrations`` generated inside
+  site-packages for projects using ``BigAutoField`` with earlier versions, so
+  databases that already applied it see nothing to migrate; others get the
+  column change on ``migrate``. ``RasterTile.rid`` is unchanged.
+* Packaging moved from ``setup.py`` to ``pyproject.toml``. Requires Python
+  >= 3.10 and Django >= 4.2, < 6.1. celery and boto3 are no longer
+  required: install the ``celery`` extra for ``RASTER_USE_CELERY = True``
+  and the ``s3`` extra for ``s3://`` source urls. Using either feature
+  without its package raises ``ImproperlyConfigured`` naming the extra;
+  synchronous parsing works without celery.
+* Fixed: the stored reprojected copy of a raster (``store_reprojected``) was
+  written before GDAL had flushed its pixels and held only nodata, so every
+  parse that reused it -- the per-zoom celery tasks and any re-parse without
+  a data change -- produced no tiles from zoom level 10 up (celery) or none
+  at all (re-parse). Seen with GDAL 3.6.2 and 3.10.3; copies stored by
+  earlier versions with such GDAL builds are likely all-nodata too, so
+  check or delete them (``RasterLayerReprojected``) before re-parsing.
+* Fixed: ``raster.rasterize.rasterize()`` passed GDAL an options list without
+  the terminating NULL, which could crash the process (segfault seen with
+  GDAL 3.6 and 3.10 when ``all_touched`` and ``add`` were both set).
+* Fixed: raster algebra ``NULL`` comparisons failed with numpy 1.24 - 1.26
+  (``numpy.bool``).
+* pyparsing: use the snake_case API (pyparsing 3.3 deprecates camelCase).
+* BEHAVIOUR (numpy >= 2): continuous value-count keys are ``'(0.0, 10.0)'``
+  again; with numpy 2 they had become ``'(np.float64(0.0), np.float64(10.0))'``.
+* Tests run in Docker (``docker-compose.test.yml``) against the installed
+  wheel on Python 3.10-3.14, Django 4.2-6.0, GDAL 3.6 and 3.10.
+
 0.8
 ---
 * Django 3.0 compatability.

@@ -1,11 +1,27 @@
 import shutil
 import traceback
 
-from celery import group, shared_task
-
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from raster.tiles.const import GLOBAL_MAX_ZOOM_LEVEL, MIN_ZOOMLEVEL_TASK_PARALLEL
 from raster.tiles.parser import RasterLayerParser
+
+try:
+    from celery import group, shared_task
+except ImportError:
+    # Celery is optional (the ``celery`` extra). Without it the functions
+    # below are plain functions, which is all synchronous parsing needs;
+    # parse() refuses RASTER_USE_CELERY = True with a clear error.
+    group = None
+
+    def shared_task(func):
+        return func
+
+CELERY_MISSING_MESSAGE = (
+    'RASTER_USE_CELERY is True, but celery is not installed. Install it with '
+    '`pip install "django-raster4[celery]"`, or set RASTER_USE_CELERY = False '
+    'to parse rasters synchronously.'
+)
 
 
 @shared_task
@@ -83,6 +99,10 @@ def parse(rasterlayer_id):
     """
     Parse raster layer to extract metadata and create tiles.
     """
+    parse_async = getattr(settings, 'RASTER_USE_CELERY', False)
+    if parse_async and group is None:
+        raise ImproperlyConfigured(CELERY_MISSING_MESSAGE)
+
     parser = RasterLayerParser(rasterlayer_id)
     parser.log('Started parsing raster.')
 
@@ -96,7 +116,6 @@ def parse(rasterlayer_id):
             zoom_range = None
 
     # Check if parsing should happen asynchronously
-    parse_async = getattr(settings, 'RASTER_USE_CELERY', False)
     parse_single_task = getattr(settings, 'RASTER_PARSE_SINGLE_TASK', False)
     if parse_async and not parse_single_task:
         if zoom_range is not None:

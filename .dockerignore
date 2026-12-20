@@ -1,0 +1,4 @@
+# Test images (Dockerfile.test) only need the pinned requirement lists; the
+# package itself is mounted and built at run time.
+*
+!docker/test/requirements/

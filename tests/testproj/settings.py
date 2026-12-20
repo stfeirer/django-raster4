@@ -51,7 +51,12 @@ TEMPLATES = [
 
 ROOT_URLCONF = 'raster.urls'
 
-RASTER_USE_CELERY = True
+# The default since Django 5.0; explicit so that Django 4.2 does not warn.
+USE_TZ = True
+
+# RASTER_USE_CELERY=0 in the environment runs the suite with synchronous
+# parsing (the core-only test cell, which has no celery installed).
+RASTER_USE_CELERY = os.environ.get('RASTER_USE_CELERY', '1') == '1'
 
 CELERY_TASK_ALWAYS_EAGER = True
 CELERY_TASK_EAGER_PROPAGATES = True

@@ -1,0 +1,11 @@
+# Core install only: no celery, no boto3 (the `celery` and `s3` extras).
+Django>=5.2,<5.3
+numpy
+Pillow
+pyparsing
+django-colorful
+psycopg2-binary
+# test / build tooling
+mock
+setuptools>=77
+wheel

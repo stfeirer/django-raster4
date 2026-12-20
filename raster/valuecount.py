@@ -296,7 +296,7 @@ class Aggregator(object):
             scaling_factor = abs(self.rastgeom.scale.x * self.rastgeom.scale.y) * 0.000247105381
 
         results = {
-            str(int(k) if type(k) == numpy.float64 and int(k) == k else k):
+            str(int(k) if type(k) is numpy.float64 and int(k) == k else k):
             v * scaling_factor for k, v in results.items()
         }
 

@@ -1,0 +1,35 @@
+# Test image for django-raster4 (one image per matrix cell, see
+# docker-compose.test.yml).
+#
+# The image holds only the interpreter, the system GDAL/GEOS/PROJ libraries and
+# the cell's pinned Python dependencies -- NOT the package itself. At run time
+# docker/test/run-tests.sh builds a wheel from the tree mounted at /src,
+# installs it into site-packages and runs the test suite from a copy of tests/
+# only, so what is tested is the installed package, not the source folder.
+#
+# Build context is the repository folder; .dockerignore keeps it down to
+# docker/test/.
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+FROM ${PYTHON_IMAGE}
+
+ARG CELL=prodlike
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore
+
+# binutils: ctypes.util.find_library() needs it to locate libgdal/libgeos_c.
+# gdal-bin pulls in the distro libgdal (bookworm: GDAL 3.6.2, trixie: 3.10.x).
+# Django talks to GDAL through ctypes, so no Python GDAL bindings are needed.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends binutils gdal-bin libproj-dev \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY docker/test/requirements/${CELL}.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+
+ENV CELL=${CELL}
+WORKDIR /tmp
+CMD ["sh", "/harness/run-tests.sh"]

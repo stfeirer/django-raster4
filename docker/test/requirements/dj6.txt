@@ -1,0 +1,13 @@
+# Django 6.0 with the latest releases of the rest.
+Django>=6.0,<6.1
+numpy
+Pillow
+pyparsing
+django-colorful
+celery
+boto3
+psycopg2-binary
+# test / build tooling
+mock
+setuptools>=77
+wheel

@@ -49,7 +49,9 @@ def rasterize(geom, rast, burn_value=1, all_touched=False, add=False):
     if add:
         papsz_options.append('MERGE_ALG=ADD'.encode())
 
-    papsz_options = (c_char_p * len(papsz_options))(*papsz_options)
+    # GDAL reads papszOptions as a NULL-terminated string list; without the
+    # terminator it reads past the end of the array.
+    papsz_options = (c_char_p * (len(papsz_options) + 1))(*papsz_options, None)
 
     # Rasterize this geometry
     rasterize_geometries(
