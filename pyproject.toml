@@ -14,14 +14,20 @@ authors = [
     { name = "Mike Flaxman" },
     { name = "Alexandre Serra", email = "me@alexandreserra.com" },
 ]
+# Python 3.10 is the lowest Django 5.2 supports.
 requires-python = ">=3.10"
-# Tested by docker-compose.test.yml: cells prodlike (Python 3.12 / Django 5.1
-# / GDAL 3.6), current (3.14 / 5.2 / GDAL 3.10), dj6 (3.14 / 6.0), min (3.10 /
-# Django 4.2 and the lower bounds below) and core (no extras).
+# Tested by docker-compose.test.yml: cells prodlike (Python 3.12 / Django 5.2
+# / GDAL 3.6), current (3.14 / 5.2 / GDAL 3.10), dj6 (3.14 / 6.0), floor
+# (3.10 / Django 5.2.0 / GDAL 3.6 and the lower bounds below) and core (no
+# extras).
 dependencies = [
-    "Django>=4.2,<6.1",
+    "Django>=5.2,<6.1",
     "numpy>=1.24",
-    "Pillow>=10.3",
+    # Pillow 13.0 is the first release without the pip-audit advisories of
+    # the 12.x line (42 in 12.3.0), but it needs Python >= 3.11; 12.3 is the
+    # newest release that still supports Python 3.10.
+    "Pillow>=13.0; python_version >= '3.11'",
+    "Pillow>=12.3; python_version < '3.11'",
     "pyparsing>=3.0.9",
     # Needed by the models and by migration 0008.
     "django-colorful>=1.3",
@@ -31,8 +37,6 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Web Environment",
     "Framework :: Django",
-    "Framework :: Django :: 4.2",
-    "Framework :: Django :: 5.1",
     "Framework :: Django :: 5.2",
     "Framework :: Django :: 6.0",
     "Intended Audience :: Developers",

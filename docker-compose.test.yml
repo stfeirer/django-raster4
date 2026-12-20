@@ -4,10 +4,11 @@
 #   docker compose -f docker-compose.test.yml run --rm <cell>
 #
 # Cells:
-#   prodlike  Python 3.12.8 / Django 5.1.3 / GDAL 3.6.2 -- the production stack
+#   prodlike  Python 3.12.8 / Django 5.2 LTS / GDAL 3.6.2 / numpy 2.3.3 --
+#             the production stack after its move to Django 5.2
 #   current   Python 3.14   / Django 5.2 LTS / GDAL 3.10
 #   dj6       Python 3.14   / Django 6.0     / GDAL 3.10
-#   min       Python 3.10   / Django 4.2 LTS / GDAL 3.6.2, lowest declared
+#   floor     Python 3.10   / Django 5.2.0   / GDAL 3.6.2, lowest declared
 #             dependency versions
 #   core      as `current`, but without the optional extras (no celery, no
 #             boto3): parsing runs synchronously
@@ -95,18 +96,18 @@ services:
       <<: *db-env
       DB_NAME: raster_dj6
 
-  min:
+  floor:
     <<: *cell
-    image: django-raster4-test:min
+    image: django-raster4-test:floor
     build:
       context: .
       dockerfile: Dockerfile.test
       args:
         PYTHON_IMAGE: python:3.10-slim-bookworm
-        CELL: min
+        CELL: floor
     environment:
       <<: *db-env
-      DB_NAME: raster_min
+      DB_NAME: raster_floor
 
   core:
     <<: *cell

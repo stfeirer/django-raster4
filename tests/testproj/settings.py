@@ -51,7 +51,7 @@ TEMPLATES = [
 
 ROOT_URLCONF = 'raster.urls'
 
-# The default since Django 5.0; explicit so that Django 4.2 does not warn.
+# The default since Django 5.0 (made explicit when Django 4.2 was supported).
 USE_TZ = True
 
 # RASTER_USE_CELERY=0 in the environment runs the suite with synchronous
