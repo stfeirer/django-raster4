@@ -126,10 +126,12 @@ def get_raster_tiles(layer_ids, tilez, tilex, tiley):
     return result
 
 
-def get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez):
+def get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez, *, band=0):
     """
-    The band 0 value of many layers at one Web Mercator point, in one query
-    (two when the point lies on a tile boundary, see below).
+    The value of band ``band`` (0-based; PostGIS band ``band + 1``) of many
+    layers at one Web Mercator point, in one query (two when the point lies
+    on a tile boundary, see below). Pass only layers that have that band: a
+    layer without it gets None.
 
     Returns ``{layer_id: value}`` for every layer that has a tile at the
     point: ``value`` is a float, or None where the pixel is the band's
@@ -157,9 +159,11 @@ def get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez):
     (0.30000001192092896 is returned as 0.3).
 
     Raises ValueError for a point outside the Web Mercator world, a
-    non-finite coordinate, or a zoom level outside 0-31; TypeError when
-    ``layer_ids`` is a string.
+    non-finite coordinate, a zoom level outside 0-31 or a negative band;
+    TypeError when ``layer_ids`` is a string.
     """
+    if isinstance(band, bool) or not isinstance(band, int) or band < 0:
+        raise ValueError('band must be a non-negative integer.')
     tilez = int(tilez)
     if tilez < 0:
         raise ValueError('Zoom levels must not be negative.')
@@ -195,7 +199,7 @@ def get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez):
     fields = ('rasterlayer_id', 'tilez', 'tilex', 'tiley', 'pixel_value', 'pixel_nodata', 'pixel_type')
     result = {}
     outside = {}
-    for layer_id, z, x, y, value, nodata, pixel_type in _pixel_rows(RasterTile.objects.filter(rid__in=chosen),
+    for layer_id, z, x, y, value, nodata, pixel_type in _pixel_rows(RasterTile.objects.filter(rid__in=chosen), band,
                                                                     xcoord, ycoord).values_list(*fields):
         if value is None:
             # With exclude_nodata_value=false, ST_Value is NULL only for a
@@ -219,14 +223,14 @@ def get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez):
             xs = [x] + [x - 1] * (xcoord - xmin <= tolerance) + [x + 1] * (xmax - xcoord <= tolerance)
             ys = [y] + [y - 1] * (ymax - ycoord <= tolerance) + [y + 1] * (ycoord - ymin <= tolerance)
             neighbours |= Q(rasterlayer_id__in=layers, tilez=z, tilex__in=xs, tiley__in=ys) & ~Q(tilex=x, tiley=y)
-        retry = _pixel_rows(RasterTile.objects.filter(neighbours), xcoord, ycoord).order_by('rasterlayer_id', 'rid')
+        retry = _pixel_rows(RasterTile.objects.filter(neighbours), band, xcoord, ycoord).order_by('rasterlayer_id', 'rid')
         for layer_id, _, _, _, value, nodata, pixel_type in retry.values_list(*fields):
             if value is not None and outside.pop(layer_id, None) is not None:
                 result[layer_id] = _pixel_value(value, nodata, pixel_type)
     return result
 
 
-def _pixel_rows(tiles, xcoord, ycoord):
+def _pixel_rows(tiles, band, xcoord, ycoord):
     """``tiles`` annotated with the band 0 value at the point, its nodata value and pixel type."""
     point = Func(
         Func(Value(xcoord), Value(ycoord), function='ST_MakePoint'),
@@ -235,9 +239,9 @@ def _pixel_rows(tiles, xcoord, ycoord):
     return tiles.annotate(
         # exclude_nodata_value=false: the raw value, NULL only outside the
         # tile; nodata is decided by _pixel_value.
-        pixel_value=Func(F('rast'), Value(1), point, Value(False), function='ST_Value', output_field=FloatField()),
-        pixel_nodata=Func(F('rast'), Value(1), function='ST_BandNoDataValue', output_field=FloatField()),
-        pixel_type=Func(F('rast'), Value(1), function='ST_BandPixelType', output_field=CharField()),
+        pixel_value=Func(F('rast'), Value(band + 1), point, Value(False), function='ST_Value', output_field=FloatField()),
+        pixel_nodata=Func(F('rast'), Value(band + 1), function='ST_BandNoDataValue', output_field=FloatField()),
+        pixel_type=Func(F('rast'), Value(band + 1), function='ST_BandPixelType', output_field=CharField()),
     )
 
 

@@ -503,19 +503,20 @@ class DatesTests(TimeSeriesViewTestCase):
         return response.status_code, self.strict_json(response)
 
     def test_observed_series(self):
-        self.assertEqual(self.dates('tsv'), (200, {'dates': ['2026-01-04', '2026-01-02', '2026-01-01']}))
-        self.assertEqual(self.dates('tsv', area='east'), (200, {'dates': ['2026-01-01']}))
-        self.assertEqual(self.dates('nothing'), (200, {'dates': []}))
+        self.assertEqual(self.dates('tsv'), (200, {'dates': ['2026-01-04', '2026-01-02', '2026-01-01'],
+                                                   'numbands': 1}))
+        self.assertEqual(self.dates('tsv', area='east'), (200, {'dates': ['2026-01-01'], 'numbands': 1}))
+        self.assertEqual(self.dates('nothing'), (200, {'dates': [], 'numbands': None}))
 
     def test_forecast_series(self):
         self.assertEqual(self.dates('tsvfc'), (200, {
-            'dates': ['2026-01-02', '2026-01-01'],
+            'dates': ['2026-01-02', '2026-01-01'], 'numbands': 1,
             'fc_days': {'2026-01-02': [0], '2026-01-01': [0, 1]},
         }))
         self.assertEqual(self.dates('tsvfc', fc_day=1), (200, {
-            'dates': ['2026-01-01'], 'fc_days': {'2026-01-01': [1]},
+            'dates': ['2026-01-01'], 'numbands': 1, 'fc_days': {'2026-01-01': [1]},
         }))
-        self.assertEqual(self.dates('tsvfc', fc_day=5), (200, {'dates': []}))
+        self.assertEqual(self.dates('tsvfc', fc_day=5), (200, {'dates': [], 'numbands': None}))
 
     def test_trailing_slash_is_optional(self):
         url = reverse('timeseries-dates', kwargs={'datavar': 'tsv'})
@@ -1031,7 +1032,8 @@ class ReviewFixTests(TimeSeriesViewTestCase):
             status=RasterLayerParseStatus.FAILED)
         url = reverse('timeseries-dates', kwargs={'datavar': 'tsvfc'})
         self.assertEqual(self.strict_json(self.client.get(url)),
-                         {'dates': ['2026-01-02', '2026-01-01'], 'fc_days': {'2026-01-02': [0], '2026-01-01': [0]}})
+                         {'dates': ['2026-01-02', '2026-01-01'], 'numbands': 1,
+                          'fc_days': {'2026-01-02': [0], '2026-01-01': [0]}})
 
     def test_unconfigured_endpoints_are_404(self):
         # F4 / R9: an unset RASTER_TIMESERIES_MODEL was a 500 on every request.
@@ -1215,9 +1217,9 @@ class PixelEdgeTests(TestCase):
         retried = []
         original = lookup_module._pixel_rows
 
-        def spy(tiles, xcoord, ycoord):
+        def spy(tiles, *args, **kwargs):
             retried.append(tiles.count())
-            return original(tiles, xcoord, ycoord)
+            return original(tiles, *args, **kwargs)
 
         layer = RasterLayer.objects.create(name='retry')
         retries = 0

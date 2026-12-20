@@ -25,6 +25,7 @@ these replace for projects that only need the basics):
   on any other ``datavar`` is refused (400 both).
 """
 import datetime
+import json
 import logging
 import math
 import os
@@ -39,14 +40,19 @@ from django.conf import settings
 from django.contrib.gis.gdal import GDALRaster
 from django.contrib.gis.gdal.raster.const import VSI_MEM_FILESYSTEM_BASE_PATH
 from django.core.exceptions import ImproperlyConfigured
+from django.db.models import Min
 from django.http import Http404, HttpResponse, JsonResponse
 from django.views.generic import View
 from raster.const import IMG_FORMATS
 from raster.exceptions import RasterAlgebraException, RasterException
 from raster.models import Legend, RasterLayerParseStatus
+from raster.permissions import RasterPermissionMixin
+from raster.stretch import linear_stretch, stretched_to_bytes
 from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESIZE
 from raster.tiles.lookup import MAX_LOOKUP_ZOOM, _warp_to_tile, get_raster_pixel_values, get_raster_tiles
-from raster.timeseries import _has_field, get_timeseries_model, series_band_statistics, timeseries_layers
+from raster.timeseries import (
+    _has_field, get_timeseries_model, series_band_distribution, series_band_statistics, timeseries_layers
+)
 from raster.utils import band_data_to_image
 from raster.views import RasterView
 
@@ -75,8 +81,22 @@ MAX_FC_DAY = 32767
 
 _DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
 _FC_DAY = re.compile(r'[0-9]{1,5}')
+_BAND = re.compile(r'[0-9]{1,6}')
 
 GDAL_FLOAT32 = 6
+GDAL_FLOAT64 = 7
+# GDAL types whose every value float32 holds exactly (Byte, UInt16, Int16,
+# Float32, Int8); the colour endpoint's .tif is float64 for any other type.
+FLOAT32_EXACT_TYPES = {1, 2, 3, 6, 14}
+
+# The colour endpoint (TimeSeriesRgbView).
+STRETCHES = ('linear', 'percentile', 'stddev', 'histeq')
+DEFAULT_STRETCH = 'percentile'
+STATS_MODES = ('series', 'date', 'explicit')
+DEFAULT_STATS = 'series'
+# Provisional defaults, not tuned on real imagery.
+DEFAULT_CLIP = (2.0, 98.0)
+DEFAULT_N_STD = 2.0
 
 
 class TimeSeriesParameterError(Exception):
@@ -304,6 +324,18 @@ def _series_rows(model, datavar, start, end, area, fc_day, fields, *, cap, setti
     return rows
 
 
+def _tile_indexes(z, x, y):
+    """The url's tile indexes as ints; TimeSeriesParameterError (400) for an impossible tile."""
+    if max(len(z), len(x), len(y)) > 12:
+        raise TimeSeriesParameterError('Tile indexes are too large.')
+    z, x, y = int(z), int(x), int(y)
+    if z > MAX_LOOKUP_ZOOM:
+        raise TimeSeriesParameterError('Zoom levels above {} are not supported.'.format(MAX_LOOKUP_ZOOM))
+    if x >= 2 ** z or y >= 2 ** z:
+        raise TimeSeriesParameterError('Tile indexes x and y must be below 2 ** z.')
+    return z, x, y
+
+
 def _finite_or_none(value):
     if value is None:
         return None
@@ -322,6 +354,16 @@ def _band_as_float32(band):
     return result
 
 
+def _band_as_float64(band):
+    """Band data as float64, NaN where the band holds its nodata value (compared in the band's type)."""
+    data = band.data()
+    result = data.astype(numpy.float64)
+    nodata = band.nodata_value
+    if nodata is not None and not math.isnan(nodata):
+        result[data == nodata] = numpy.nan
+    return result
+
+
 class TimeSeriesTileView(RasterView):
     """
     ``timeseries/tiles/<datavar>/<z>/<x>/<y>.<png|jpg|tif>``: a statistic of
@@ -333,6 +375,8 @@ class TimeSeriesTileView(RasterView):
     ``store`` and ``entries``, and the image enhancements.
     """
 
+    json_errors = True
+
     def get(self, request, datavar, z, x, y, frmt):
         try:
             return self.render(datavar, z, x, y)
@@ -342,13 +386,7 @@ class TimeSeriesTileView(RasterView):
             return _not_found(exc)
 
     def render(self, datavar, z, x, y):
-        if max(len(z), len(x), len(y)) > 12:
-            raise TimeSeriesParameterError('Tile indexes are too large.')
-        z, x, y = int(z), int(x), int(y)
-        if z > MAX_LOOKUP_ZOOM:
-            raise TimeSeriesParameterError('Zoom levels above {} are not supported.'.format(MAX_LOOKUP_ZOOM))
-        if x >= 2 ** z or y >= 2 ** z:
-            raise TimeSeriesParameterError('Tile indexes x and y must be below 2 ** z.')
+        z, x, y = _tile_indexes(z, x, y)
         self.start, self.end = _date_range(self.request, required=True)
         self.statistic = _statistic(self.request, default=DEFAULT_STATISTIC)
         if self.start == self.end:
@@ -474,15 +512,295 @@ class TimeSeriesTileView(RasterView):
         return self._default_range
 
 
-class TimeSeriesDatesView(View):
+def _choice(request, name, choices, default):
+    value = _param(request, name)
+    if value is None:
+        return default
+    value = value.lower()
+    if value not in choices:
+        raise TimeSeriesParameterError("'{}' must be one of {}.".format(name, ', '.join(choices)))
+    return value
+
+
+def _numbers(request, name, counts, what):
+    """
+    The parameter as a list of finite floats, ``len`` in ``counts``; None
+    when absent. ``what`` describes the expected value in the error.
+    """
+    value = _param(request, name)
+    if value is None:
+        return None
+    message = "'{}' must be {}.".format(name, what)
+    try:
+        numbers = [float(part) for part in value.split(',')]
+    except ValueError:
+        raise TimeSeriesParameterError(message) from None
+    if len(numbers) not in counts or not all(math.isfinite(number) for number in numbers):
+        raise TimeSeriesParameterError(message)
+    return numbers
+
+
+def _three(numbers):
+    """One value per channel: a single value is used for all three."""
+    return numbers * 3 if len(numbers) == 1 else numbers
+
+
+def _rgb_bands(request):
+    """``bands=R,G,B`` as three ints (1-based), or None when absent."""
+    value = _param(request, 'bands')
+    if value is None:
+        return None
+    parts = [part.strip() for part in value.split(',')]
+    if len(parts) != 3 or not all(_BAND.fullmatch(part) for part in parts):
+        raise TimeSeriesParameterError(
+            "'bands' must be three band numbers R,G,B, counted from 1 as in GDAL (e.g. bands=4,3,2).")
+    bands = [int(part) for part in parts]
+    if min(bands) < 1:
+        raise TimeSeriesParameterError("'bands' are counted from 1 (band 1 is the first band).")
+    return bands
+
+
+class RgbParameters:
+    """The colour endpoint's query parameters, checked (TimeSeriesParameterError for 400)."""
+
+    def __init__(self, request):
+        for name in ('start', 'end', 'start_date', 'end_date'):
+            if _param(request, name) is not None:
+                raise TimeSeriesParameterError("The colour endpoint takes one 'date', not a range ('{}').".format(name))
+        self.date = _parse_date('date', _param(request, 'date'))
+        if self.date is None:
+            raise TimeSeriesParameterError("'date' is required, as YYYY-MM-DD.")
+        self.bands = _rgb_bands(request)
+        self.stats = _choice(request, 'stats', STATS_MODES, DEFAULT_STATS)
+        stretch = _choice(request, 'stretch', STRETCHES, None)
+        if self.stats == 'explicit':
+            if stretch not in (None, 'linear'):
+                raise TimeSeriesParameterError('stats=explicit works with stretch=linear only.')
+            stretch = 'linear'
+        self.stretch = stretch or DEFAULT_STRETCH
+
+        clip = _numbers(request, 'clip', (2,), 'two percentiles lo,hi with 0 <= lo < hi <= 100')
+        if clip is not None:
+            if self.stretch != 'percentile':
+                raise TimeSeriesParameterError("'clip' applies only to stretch=percentile.")
+            if not 0 <= clip[0] < clip[1] <= 100:
+                raise TimeSeriesParameterError("'clip' must be two percentiles lo,hi with 0 <= lo < hi <= 100.")
+        self.clip = tuple(clip) if clip is not None else DEFAULT_CLIP
+
+        n_std = _numbers(request, 'n_std', (1,), 'a positive number')
+        if n_std is not None:
+            if self.stretch != 'stddev':
+                raise TimeSeriesParameterError("'n_std' applies only to stretch=stddev.")
+            if not n_std[0] > 0:
+                raise TimeSeriesParameterError("'n_std' must be a positive number.")
+        self.n_std = n_std[0] if n_std is not None else DEFAULT_N_STD
+
+        gamma = _numbers(request, 'gamma', (1, 3), 'one positive number, or three (R,G,B)')
+        if gamma is not None and not all(value > 0 for value in gamma):
+            raise TimeSeriesParameterError("'gamma' must be one positive number, or three (R,G,B).")
+        self.gamma = _three(gamma) if gamma is not None else [1.0, 1.0, 1.0]
+
+        minimum = _numbers(request, 'min', (1, 3), 'one number, or three (R,G,B)')
+        maximum = _numbers(request, 'max', (1, 3), 'one number, or three (R,G,B)')
+        if self.stats == 'explicit':
+            if minimum is None or maximum is None:
+                raise TimeSeriesParameterError("stats=explicit needs 'min' and 'max' (one number, or three).")
+            self.minimum, self.maximum = _three(minimum), _three(maximum)
+            if not all(low < high for low, high in zip(self.minimum, self.maximum)):
+                raise TimeSeriesParameterError("Each 'min' must be below its 'max'.")
+        elif minimum is not None or maximum is not None:
+            raise TimeSeriesParameterError("'min' and 'max' apply only to stats=explicit.")
+
+
+class TimeSeriesRgbView(TimeSeriesTileView):
+    """
+    ``timeseries/rgb/<datavar>/<z>/<x>/<y>.<png|jpg|tif>``: three bands of
+    the series' layers on one date as a colour image, each band stretched
+    to 0-255.
+
+    Query parameters (see docs/timeseries.rst): ``date`` (required);
+    ``bands=R,G,B`` (1-based, required for layers with 3 or more bands,
+    default 1,1,1); ``stretch`` (linear, percentile, stddev, histeq;
+    default percentile); ``clip`` (percentile, default 2,98); ``n_std``
+    (stddev, default 2); ``gamma`` (one or three, default 1); ``stats``
+    (series, date, explicit; default series) and ``min``/``max`` for
+    explicit; ``area``; ``fc_day``; the image enhancements. Stretch
+    statistics come from the stored band metadata, never from the pixels:
+    ``stats=series`` pools every finished layer of ``datavar`` (any area and
+    lead day), so a value has the same colour on every date.
+    """
+
+    def render(self, datavar, z, x, y):
+        z, x, y = _tile_indexes(z, x, y)
+        params = RgbParameters(self.request)
+        self.datavar = datavar
+        self.area = _param(self.request, 'area')
+        self.fc_day = _fc_day(self.request)
+        _check_fc_day(datavar, self.fc_day, required=True)
+
+        self.model = _timeseries_model()
+        rows = _series_rows(self.model, datavar, params.date, params.date, self.area, self.fc_day,
+                            ['pk', 'metadata__numbands'], cap=max_layers_per_request(), setting=MAX_LAYERS_SETTING,
+                            kind='tile')
+        if not rows:
+            return self.empty_tile()
+        bands = self.check_bands(params.bands, [row[1] for row in rows if row[1] is not None])
+
+        tiles = get_raster_tiles([row[0] for row in rows], z, x, y)
+        tilesize = int(getattr(settings, 'RASTER_TILESIZE', WEB_MERCATOR_TILESIZE))
+        arrays, datatypes, reference = {}, set(), None
+        for row in rows:
+            rast = tiles.pop(row[0], None)
+            if rast is None:
+                continue
+            if (rast.width, rast.height) != (tilesize, tilesize):
+                rast = _warp_to_tile(rast, z, x, y)
+            if reference is None:
+                reference = rast
+            for band in set(bands):
+                if band > len(rast.bands):
+                    raise TimeSeriesParameterError('Band {} is not in every layer of this date.'.format(band))
+                arrays.setdefault(band, []).append(_band_as_float64(rast.bands[band - 1]))
+                datatypes.add(rast.bands[band - 1].datatype())
+        if reference is None:
+            return self.empty_tile()
+
+        # The layers of the date averaged per band, ignoring nodata and NaN.
+        by_band = {band: found[0] if len(found) == 1 else time_statistic(numpy.stack(found), 'mean')
+                   for band, found in arrays.items()}
+        values = numpy.stack([by_band[band] for band in bands])
+        valid = numpy.isfinite(values).all(axis=0)
+        if not valid.any():
+            return self.empty_tile()
+
+        if self.kwargs.get('frmt') == 'tif':
+            return self.rgb_tif_response(values, reference, datatypes)
+
+        self.params, self.date_scope = params, (params.date, self.area, self.fc_day)
+        self._statistics, self._distributions = {}, {}
+        channels, low, high = [], [], []
+        for channel, band in enumerate(bands):
+            stretched, limits = self.stretch_channel(channel, band, values[channel])
+            channels.append(stretched_to_bytes(stretched, params.gamma[channel]))
+            if limits is not None:
+                low.append(limits[0])
+                high.append(limits[1])
+
+        rgba = numpy.zeros(valid.shape + (4,), dtype=numpy.uint8)
+        for channel in range(3):
+            rgba[..., channel] = numpy.where(valid, channels[channel], 0)
+        rgba[..., 3] = numpy.where(valid, 255, 0)
+        response = self.write_img_to_response(Image.fromarray(rgba), {})
+        description = {'bands': bands, 'stretch': params.stretch, 'stats': params.stats, 'gamma': params.gamma}
+        if params.stretch != 'histeq':
+            description.update(lo=low, hi=high)
+        response['stretch'] = json.dumps(description, allow_nan=False)
+        return response
+
+    def check_bands(self, bands, numbands):
+        """``bands`` checked against the band count of the date's layers (the smallest); default 1,1,1."""
+        count = min(numbands) if numbands else None
+        if bands is None:
+            if count is not None and count >= 3:
+                raise TimeSeriesParameterError(
+                    "'bands' is required for layers with {} bands: three band numbers R,G,B counted from 1 "
+                    "(e.g. bands=3,2,1).".format(count))
+            return [1, 1, 1]
+        if count is not None and max(bands) > count:
+            raise TimeSeriesParameterError("'bands' must be between 1 and {} (the bands of every layer on this "
+                                           "date).".format(count))
+        return bands
+
+    def stretch_channel(self, channel, band, values):
+        """(values stretched to [0, 1], (lo, hi) or None for histeq) for one channel showing ``band``."""
+        params = self.params
+        if params.stats == 'explicit':
+            limits = (params.minimum[channel], params.maximum[channel])
+        elif params.stretch == 'linear':
+            stats = self.band_statistics(band)
+            if stats.min is None or stats.max is None:
+                raise TimeSeriesParameterError(self.missing('minimum and maximum', band))
+            limits = (float(stats.min), float(stats.max))
+        elif params.stretch == 'stddev':
+            stats = self.band_statistics(band)
+            if stats.mean is None or stats.std is None:
+                raise TimeSeriesParameterError(self.missing('mean and standard deviation', band))
+            limits = (stats.mean - params.n_std * stats.std, stats.mean + params.n_std * stats.std)
+        else:
+            distribution = self.band_distribution(band)
+            if distribution is None:
+                raise TimeSeriesParameterError(self.missing('histogram', band))
+            if params.stretch == 'histeq':
+                return distribution.cdf(values), None
+            limits = (distribution.quantile(params.clip[0] / 100.0), distribution.quantile(params.clip[1] / 100.0))
+        if not all(math.isfinite(limit) for limit in limits):
+            # e.g. mean + n_std * std beyond the float range.
+            raise TimeSeriesParameterError('The stretch limits for band {} are not finite numbers.'.format(band))
+        return linear_stretch(values, *limits), limits
+
+    def missing(self, what, band):
+        scope = 'the series' if self.params.stats == 'series' else 'this date'
+        return ("No usable stored {} for band {} of '{}' over {}; choose another stretch, or stats=explicit "
+                "with min and max.".format(what, band, self.datavar, scope))
+
+    def scope(self):
+        """series_band_* arguments for the request's stats: every layer of the datavar, or this date's."""
+        if self.params.stats == 'series':
+            return (self.datavar,), {'model': self.model}
+        date, area, fc_day = self.date_scope
+        return (self.datavar, date, date), {'area': area, 'fc_day': fc_day, 'model': self.model}
+
+    def band_statistics(self, band):
+        if band not in self._statistics:
+            args, kwargs = self.scope()
+            self._statistics[band] = series_band_statistics(*args, band=band - 1, **kwargs)
+        return self._statistics[band]
+
+    def band_distribution(self, band):
+        if band not in self._distributions:
+            args, kwargs = self.scope()
+            self._distributions[band] = series_band_distribution(*args, band=band - 1, **kwargs)
+        return self._distributions[band]
+
+    def rgb_tif_response(self, values, reference, datatypes):
+        """
+        The three selected bands as a georeferenced GeoTIFF, unstretched
+        (the date's layers averaged), NaN as nodata: float32 when every
+        source band's type fits it exactly, else float64.
+        """
+        exact = datatypes <= FLOAT32_EXACT_TYPES
+        vsi_path = os.path.join(VSI_MEM_FILESYSTEM_BASE_PATH, str(uuid.uuid4()))
+        rast = GDALRaster({
+            'name': vsi_path,
+            'driver': 'tif',
+            'srid': WEB_MERCATOR_SRID,
+            'datatype': GDAL_FLOAT32 if exact else GDAL_FLOAT64,
+            'width': reference.width,
+            'height': reference.height,
+            'origin': reference.origin,
+            'scale': reference.scale,
+            'skew': reference.skew,
+            'bands': [{'data': band.astype(numpy.float32 if exact else numpy.float64), 'nodata_value': float('nan')}
+                      for band in values],
+            'papsz_options': {'compress': 'deflate'},
+        })
+        return HttpResponse(rast.vsi_buffer, IMG_FORMATS['tif'][1])
+
+
+class TimeSeriesDatesView(RasterPermissionMixin, View):
     """
     ``timeseries/dates/<datavar>/``: the dates of a series, newest first, as
-    ``{"dates": [...]}``, plus ``"fc_days": {date: [lead days]}`` when the
-    series has forecast layers. Only layers whose parse FINISHED count, as
-    in the tile and point views, so every listed date can be drawn. Query
+    ``{"dates": [...], "numbands": n}``, plus ``"fc_days": {date: [lead
+    days]}`` when the series has forecast layers. ``numbands`` is the
+    number of bands of the listed layers (the smallest, if they differ;
+    null without layers). Only layers whose parse FINISHED count, as in the
+    tile and point views, so every listed date can be drawn. Query
     parameters: ``area``, ``fc_day`` (optional for a forecast variable,
     refused for any other, as in django-nginx's get-dates).
     """
+
+    capability = 'json_data'
+    json_errors = True
 
     def get(self, request, datavar):
         try:
@@ -511,7 +829,10 @@ class TimeSeriesDatesView(View):
             for date, day in pairs.distinct():
                 fc_days.setdefault(date, []).append(day)
 
-        result = {'dates': [date.isoformat() for date in dates]}
+        result = {
+            'dates': [date.isoformat() for date in dates],
+            'numbands': selected.order_by().aggregate(numbands=Min('metadata__numbands'))['numbands'],
+        }
         if fc_day is not None:
             fc_days = {date: [fc_day] for date, days in fc_days.items() if fc_day in days}
         if fc_days:
@@ -519,20 +840,27 @@ class TimeSeriesDatesView(View):
         return JsonResponse(result)
 
 
-class TimeSeriesPixelView(View):
+class TimeSeriesPixelView(RasterPermissionMixin, View):
     """
     ``timeseries/pixel/<datavar>/<xcoord>/<ycoord>/``: the series' values at
     a point, given in Web Mercator (EPSG:3857) like the pixel view's.
 
     Query parameters: ``date``, or ``start`` and ``end`` (inclusive, both
     optional; aliases ``start_date``, ``end_date``), ``area``, ``fc_day``,
-    ``stat``. Without ``stat``: a list of ``{"date", "fc_day", "value"}``,
-    one entry per date and lead day, the layers of each averaged ignoring
-    nodata and NaN; ``value`` is null where none of them has one. With
-    ``stat``: ``{"stat", "value", "count"}``, the statistic over the dates'
-    values (``count`` dates had one); for one requested date (``date``, or
-    ``start`` equal to ``end``) the value is that date's.
+    ``stat``, ``bands``. Without ``stat``: a list of ``{"date", "fc_day",
+    "value"}``, one entry per date and lead day, the layers of each averaged
+    ignoring nodata and NaN; ``value`` is null where none of them has one.
+    With ``stat``: ``{"stat", "value", "count"}``, the statistic over the
+    dates' values (``count`` dates had one); for one requested date
+    (``date``, or ``start`` equal to ``end``) the value is that date's.
+
+    The value is band 1's. With ``bands=all`` every band's: ``"values"``
+    (a list, band 1 first) instead of ``"value"`` in each entry, and
+    ``{"stat", "values", "counts"}`` with ``stat``.
     """
+
+    capability = 'json_data'
+    json_errors = True
 
     def get(self, request, datavar, xcoord, ycoord):
         try:
@@ -548,21 +876,26 @@ class TimeSeriesPixelView(View):
         area = _param(request, 'area')
         fc_day = _fc_day(request)
         _check_fc_day(datavar, fc_day, required=True)
+        all_bands = _all_bands(request)
 
         model = _timeseries_model()
         has_fc_day = _has_field(model, 'fc_day')
         fields = ['pk', 'date', 'max_zoom', 'metadata__max_zoom'] + (['fc_day'] if has_fc_day else [])
-        rows = [
-            (row[0], row[1], row[4] if has_fc_day else None, row[2], row[3])
-            for row in _series_rows(model, datavar, start, end, area, fc_day, fields,
-                                    cap=max_point_layers(), setting=MAX_POINT_LAYERS_SETTING, kind='point')
-        ]
+        if all_bands:
+            fields.append('metadata__numbands')
+        found_rows = _series_rows(model, datavar, start, end, area, fc_day, fields,
+                                  cap=max_point_layers(), setting=MAX_POINT_LAYERS_SETTING, kind='point')
+        rows = [(row[0], row[1], row[4] if has_fc_day else None, row[2], row[3]) for row in found_rows]
 
         # Read the pixel at the highest zoom level any of the layers is tiled
         # at; get_raster_pixel_values falls back to each layer's own highest
         # tile covering the point.
         zooms = [zoom for row in rows for zoom in row[3:] if zoom is not None]
         tilez = min(max(max(zooms), 0), MAX_LOOKUP_ZOOM) if zooms else MAX_LOOKUP_ZOOM
+        if all_bands:
+            # A layer without metadata is taken to have one band.
+            numbands = {row[0]: row[-1] or 1 for row in found_rows}
+            return self.all_bands(rows, numbands, xcoord, ycoord, tilez, statistic, start, end)
         try:
             values = get_raster_pixel_values([row[0] for row in rows], xcoord, ycoord, tilez)
         except ValueError as exc:
@@ -590,6 +923,57 @@ class TimeSeriesPixelView(View):
             value = _finite_or_none(time_statistic(found, statistic))
         return JsonResponse({'stat': statistic, 'value': value, 'count': int(found.size)},
                             json_dumps_params={'allow_nan': False})
+
+    def all_bands(self, rows, numbands, xcoord, ycoord, tilez, statistic, start, end):
+        """
+        ``bands=all``: the series' values of every band at the point, read
+        per band (one query each) for the layers that have it, then grouped
+        and reduced as band 1's are.
+        """
+        values = []
+        for band in range(max(numbands.values(), default=0)):
+            ids = [row[0] for row in rows if numbands[row[0]] > band]
+            try:
+                values.append(get_raster_pixel_values(ids, xcoord, ycoord, tilez, band=band))
+            except ValueError as exc:
+                raise TimeSeriesParameterError(str(exc)) from None
+
+        def band_means(group):
+            count = max(numbands[pk] for pk in group)
+            return [_mean_or_none([values[band].get(pk) for pk in group if numbands[pk] > band])
+                    for band in range(count)]
+
+        if statistic is None:
+            groups = _group(rows, {row[0]: row[0] for row in rows}, lambda row: (row[1], row[2]))
+            series = [{'date': date.isoformat(), 'fc_day': day, 'values': band_means(group)}
+                      for (date, day), group in groups.items()]
+            return JsonResponse(series, safe=False, json_dumps_params={'allow_nan': False})
+
+        by_date = [band_means(group) for group in _group(rows, {row[0]: row[0] for row in rows},
+                                                         lambda row: row[1]).values()]
+        results, counts = [], []
+        for band in range(max(numbands.values(), default=0)):
+            found = numpy.array([means[band] for means in by_date if len(means) > band and means[band] is not None],
+                                dtype=numpy.float64)
+            if not found.size:
+                results.append(None)
+            elif start is not None and start == end:
+                results.append(_finite_or_none(found[0]))
+            else:
+                results.append(_finite_or_none(time_statistic(found, statistic)))
+            counts.append(int(found.size))
+        return JsonResponse({'stat': statistic, 'values': results, 'counts': counts},
+                            json_dumps_params={'allow_nan': False})
+
+
+def _all_bands(request):
+    """True for ``bands=all`` (case ignored); False when absent; 400 otherwise."""
+    value = _param(request, 'bands')
+    if value is None:
+        return False
+    if value.lower() != 'all':
+        raise TimeSeriesParameterError("'bands' must be 'all' (every band's value), or left out (band 1).")
+    return True
 
 
 def _group(rows, values, key):

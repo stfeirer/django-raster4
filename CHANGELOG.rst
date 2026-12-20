@@ -3,6 +3,48 @@ django-raster change log
 
 unreleased
 ----------
+* NEW: ``timeseries/rgb/<datavar>/<z>/<x>/<y>.<png|jpg|tif>``, three bands of
+  a multi-band series on one date as a colour image: ``bands=R,G,B``
+  (1-based), ``stretch`` (``linear``, ``percentile`` (default), ``stddev``,
+  ``histeq``), ``clip`` (default 2,98), ``n_std`` (default 2), ``gamma``,
+  and ``stats`` (``series`` (default: every finished layer of the datavar,
+  so a value has the same colour on every date), ``date``, or ``explicit``
+  with ``min``/``max``). The statistics come from the stored band metadata
+  and histograms, not from the pixels (``raster.stretch``,
+  ``raster.timeseries.series_band_distribution``). ``.tif`` returns the
+  three bands unstretched. See ``docs/timeseries.rst``.
+* NEW: ``timeseries/pixel/...?bands=all`` returns every band's value per
+  date (``values``) or per statistic (``values``, ``counts``); without it
+  the output is unchanged. ``get_raster_pixel_values(..., band=0)``.
+* NEW: the dates endpoint reports ``numbands``.
+* BEHAVIOUR (access): the views in ``raster.urls`` refuse every request with
+  403 unless the project sets ``RASTER_TILE_PERMISSION_CLASSES``,
+  ``RASTER_JSON_DATA_PERMISSION_CLASSES``, ``RASTER_LEGEND_PERMISSION_CLASSES``
+  and ``RASTER_EXPORT_PERMISSION_CLASSES`` (lists of permission classes with
+  ``has_permission(request, view)``; ``raster.permissions.AllowAny`` makes a
+  capability public; an empty list refuses). Before, they had no access
+  control. A project that mounts ``raster.urls`` must add the settings when
+  it upgrades, or every raster url answers 403.
+* BEHAVIOUR (parser): a raster whose bands have different data types fails
+  to parse with "The raster has bands of mixed data types ..." (status
+  FAILED). Before, every band was stored in band 1's type, so a Float32
+  band after a Byte band was silently truncated.
+* Fixed: the algebra view's RGB ``scale=min,max`` divided by ``max`` instead
+  of ``max - min``; ``scale=max`` wrapped around above 255 for 8-bit bands;
+  a fractional minimum was truncated in integer bands; a scale that is not
+  one or two finite numbers with min < max is now a 400 (was a 500 or a
+  wrong image). RGB tiles with a ``RASTER_TILESIZE`` other than 256 were a
+  500, as was an RGB band index that the layer does not have (now 400).
+* Fixed: ``tiles/<file name>/...`` raised ValueError (500) looking up the
+  layer's default legend and range by name; it now renders as the layer id
+  does. A name matching several layers is a 400 (was a 500), an unknown
+  one a 404. ``legend/<id>`` with an id that is not a number (or too large)
+  is a 404 (was a 500). A layer name or ``legend`` title containing a NUL
+  character is a 404 (psycopg refused it: a 500).
+* Fixed: ``export`` with a malformed ``bbox`` raised "String input
+  unrecognized as WKT" (500); it now needs four finite numbers
+  ``xmin,ymin,xmax,ymax`` within -180..180 / -90..90 with min <= max (else
+  400); latitudes beyond the Web Mercator limit are clamped to it.
 * Band histograms are now binned over the band's actual min/max instead of
   being snapped outward to whole numbers. Bands whose values sit inside a
   single integer interval -- fractions, ratios, indices, probabilities --

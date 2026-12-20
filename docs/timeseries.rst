@@ -4,8 +4,9 @@ Time series
 django-raster keeps one raster file per ``RasterLayer``. A time series is a
 set of layers of one variable over time. The package provides the model
 fields, signal handling and database lookups for such a series, and basic
-endpoints: tiles of a statistic over a date range, the dates of a series and
-the values of a series at a point (see `Endpoints`_). Classification breaks,
+endpoints: tiles of a statistic over a date range, colour images of three
+bands of a multi-band series, the dates of a series and the values of a
+series at a point (see `Endpoints`_). Classification breaks,
 legends beyond the TMS view's colormap handling, export, caching and
 analysis (trends, anomalies, hot spots) belong to the project or to a
 package built on top, such as ``django-raster-timeseries``.
@@ -114,6 +115,17 @@ every helper also takes ``model=``):
     area, which overweights layers nearer the poles by 1/cos(latitude)**2.
     See ``SeriesBandStatistics``.
 
+``series_band_distribution(datavar, start_date=None, end_date=None, *, band=0, area=None, fc_day=None, model=None)``
+    The band's distribution over the same layers, pooled from their stored
+    100-bin histograms with the same area weights
+    (``raster.stretch.BandDistribution``: ``quantile(q)`` and ``cdf(values)``),
+    or None when no layer has a histogram with pixels. Used by the colour
+    endpoint's ``percentile`` and ``histeq`` stretches.
+
+``band`` is 0-based in these helpers (band 1 of a file is ``band=0``), as
+in ``RasterLayerBandMetadata.band``; the url parameter ``bands`` of the
+colour endpoint is 1-based.
+
 ``fc_day=None`` means "any lead day" (observed layers have none).
 
 ``raster.tiles.lookup.get_raster_tiles(layer_ids, tilez, tilex, tiley)``
@@ -123,9 +135,10 @@ falling back per layer to the nearest lower zoom level like
 lowest ``rid`` (``get_raster_tile`` takes whichever comes first). Zoom levels
 above 31 raise ValueError in both.
 
-``raster.tiles.lookup.get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez)``
+``raster.tiles.lookup.get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez, *, band=0)``
 returns ``{layer_id: value}`` for many layers at one Web Mercator point in
-one query: the band 0 value of the pixel holding the point, in the tile
+one query: the value of band ``band`` (0-based) of the pixel holding the
+point (a layer without that band gets None), in the tile
 ``get_raster_tiles`` would use for the tile (``tilez``, x, y) holding the
 point. PostGIS reads the value (``ST_Value``), so no tile is decoded in
 Python. ``value`` is None where the pixel is nodata, NaN or infinite; layers
@@ -143,12 +156,20 @@ zoom levels 20 and 31 (inside at zoom level 1), depending on float rounding.
 
 Endpoints
 ---------
-``raster.urls`` has three time-series endpoints for the model named in
-``RASTER_TIMESERIES_MODEL``. As for the other raster urls, they have no
-access control of their own; add it in the project's url configuration if
-the data is not public. Shown under the ``/raster/`` prefix used in
+``raster.urls`` has four time-series endpoints for the model named in
+``RASTER_TIMESERIES_MODEL``: tiles of a statistic, colour images of three
+bands, dates, and values at a point. Like the other raster urls they refuse
+every request (403, ``{"error": "Permission denied."}``) until the project
+sets the permission settings (:doc:`settings`, "Access to the raster
+views"): tiles and colour images need ``RASTER_TILE_PERMISSION_CLASSES``,
+dates and points ``RASTER_JSON_DATA_PERMISSION_CLASSES``. The check comes
+before anything else. Shown under the ``/raster/`` prefix used in
 :doc:`installation`. While ``RASTER_TIMESERIES_MODEL`` is unset or empty they
 answer 404 (``{"error": "Time-series endpoints are not configured."}``).
+
+Bands: the tile endpoint and the statistics use band 1 (index 0) of every
+layer. Only the colour endpoint and the point endpoint's ``bands=all`` read
+the other bands of a multi-band layer.
 
 Common rules:
 
@@ -262,9 +283,12 @@ Dates
     /raster/timeseries/dates/<datavar>?area=west
 
 The trailing slash is optional (``dates/<datavar>/`` works too).
-Response: ``{"dates": ["2026-01-04", "2026-01-02", ...]}``, newest first,
-plus ``"fc_days": {"2026-01-02": [0, 1, 2], ...}`` (lead days per issue
-date) when the series has forecast layers (any layer with a lead day).
+Response: ``{"dates": ["2026-01-04", "2026-01-02", ...], "numbands": 3}``,
+dates newest first, plus ``"fc_days": {"2026-01-02": [0, 1, 2], ...}`` (lead
+days per issue date) when the series has forecast layers (any layer with a
+lead day). ``numbands`` is the number of bands of the listed layers
+(``RasterLayerMetadata.numbands``; the smallest if they differ, so every
+listed date has that many), null when nothing is listed.
 Query parameters: ``area``, ``fc_day`` (forecast variables only: only
 dates with that lead day; ``fc_days`` then lists only it).
 
@@ -305,6 +329,117 @@ A request selecting more layers than ``RASTER_TIMESERIES_MAX_POINT_LAYERS``
 (default 1000, a provisional value that has not been measured) is refused
 with 400. PostGIS reads one pixel per layer, but it still reads each
 selected layer's tile from disk.
+
+The value is band 1's. ``bands=all`` returns every band's value instead,
+band 1 first, with the same rules per band (the layers of a date averaged,
+nodata skipped); ``values`` replaces ``value``::
+
+    [{"date": "2026-01-01", "fc_day": null, "values": [12.0, 340.0, null]}, ...]
+
+and with ``stat`` the response is ``{"stat": "mean", "values": [...],
+"counts": [...]}``, one statistic and one count of dates per band. A date's
+list is as long as its layers' band count (``RasterLayerMetadata.numbands``,
+1 if unknown). Each band costs one more database query. Any other value of
+``bands`` is a 400; without it the output is unchanged.
+
+Colour images of three bands
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+::
+
+    /raster/timeseries/rgb/<datavar>/<z>/<x>/<y>.<png|jpg|tif>?date=2026-01-01&bands=4,3,2
+    /raster/timeseries/rgb/<datavar>/<z>/<x>/<y>.png?date=2026-01-01&bands=4,3,2&stretch=stddev&n_std=2.5
+    /raster/timeseries/rgb/<datavar>/<z>/<x>/<y>.png?date=2026-01-01&bands=5,4,3&stats=explicit&min=0&max=3000
+
+Three bands of the layers of one date, each stretched to 0-255 and drawn as
+red, green and blue. The tile rules above apply (FINISHED layers only, the
+layers of the date averaged per band ignoring nodata and NaN, the
+forecast rule, ``area``, strict dates, the layer cap, the empty tile for a
+tile or date without data, JSON errors, 404 when no model is configured,
+the ``enhance_*`` factors).
+
+=================  ===========================================  ================================
+Parameter          Meaning                                      Default
+=================  ===========================================  ================================
+``date``           the date, ``YYYY-MM-DD``; ``start``/``end``  required
+                   are refused
+``fc_day``         lead day; required for a forecast            --
+                   ``datavar``, refused for any other
+``area``           only layers with this ``dataarea``           all
+``bands``          ``R,G,B``, three band numbers counted from   ``1,1,1`` for layers with 1 or 2
+                   1, as in GDAL and QGIS (``4,3,2`` is bands   bands; required for 3 or more
+                   4, 3, 2); a band may repeat (``2,2,2`` is
+                   band 2 in grey)
+``stretch``        ``linear``, ``percentile``, ``stddev`` or    ``percentile``
+                   ``histeq`` (case is ignored)
+``clip``           ``lo,hi`` percentiles for ``percentile``,    ``2,98`` (provisional)
+                   0 <= lo < hi <= 100
+``n_std``          standard deviations for ``stddev``, > 0      ``2`` (provisional)
+``gamma``          one value, or three (R,G,B), > 0             ``1``
+``stats``          where the stretch statistics come from:      ``series``
+                   ``series``, ``date`` or ``explicit``
+``min``, ``max``   for ``stats=explicit``: one value, or three  --
+                   (R,G,B); each min below its max
+=================  ===========================================  ================================
+
+The stretches map a value ``v`` of a band to ``s`` in [0, 1]:
+
+* ``linear``: ``s = (v - lo) / (hi - lo)``, clipped, with ``lo``/``hi`` the
+  band's minimum and maximum.
+* ``percentile``: linear, with ``lo``/``hi`` the ``clip`` percentiles of the
+  band's distribution.
+* ``stddev``: linear, with ``lo, hi = mean -/+ n_std * std``.
+* ``histeq``: ``s = F(v)``, the band's cumulative distribution (histogram
+  equalisation).
+
+Then ``s ** (1 / gamma)`` (gamma above 1 brightens the middle tones), and
+the byte ``floor(255 * s + 0.5)``. Where ``lo == hi`` (a band with one
+value), that value is drawn at ``s = 0.5``. These formulas are this
+package's own; other programs' stretches of the same name can differ in
+detail (for instance in how they round or clip).
+
+``stats`` chooses what the band's minimum, maximum, mean, standard
+deviation and distribution are taken from. None of them reads pixels: they
+come from the statistics the parser stores per layer and band
+(``RasterLayerBandMetadata``):
+
+* ``series`` (default): every FINISHED layer of ``datavar``, whatever the
+  request's ``area`` or ``fc_day``, so a value has the same colour on every
+  date, in every area and at every lead day. Minimum and maximum are the
+  extremes of the layers' stored ones, mean and standard deviation are
+  pooled as in ``series_band_statistics`` (weighted by Web Mercator area).
+* ``date``: the layers drawn (this date, ``area`` and ``fc_day``), pooled
+  the same way; colours then differ between dates.
+* ``explicit``: ``min`` and ``max`` per channel, with ``stretch=linear``
+  (the default then; any other stretch is a 400).
+
+The distribution used by ``percentile`` and ``histeq`` is pooled from the
+layers' stored 100-bin histograms, each bin's pixels taken as spread evenly
+over the bin, each layer weighted by area (``raster.stretch``). A
+percentile is therefore exact for that model and within one bin (1/100 of
+the layer's value range) of the percentile of the pixels themselves. The
+parser's histogram counts the pixels in the band's [min, max] range at the
+layer's highest zoom level, so a nodata value inside that range counts as a
+value. A layer without a stored statistic the stretch needs is left out;
+when no layer has one the request is a 400 that names the band (for
+instance layers parsed before mean and std were computed from the pixels
+may store -9999 there, see `Band statistics`_; use ``stretch=linear`` or
+``percentile``, or ``stats=explicit``).
+
+Pixels where any of the three bands is nodata (or NaN or infinite, after
+the layers of the date are averaged) are transparent in PNG and black in
+JPEG. PNG and JPEG responses have a ``stretch`` header, the JSON
+``{"bands": [4, 3, 2], "stretch": "percentile", "stats": "series", "gamma":
+[1, 1, 1], "lo": [...], "hi": [...]}`` (``lo``/``hi`` per channel, not for
+``histeq``), so a client can show the limits used.
+
+``.tif`` returns the three selected bands as they are, not stretched (the
+layers of the date averaged), as a georeferenced 3-band GeoTIFF with NaN as
+nodata: float32 when every source band is Byte, Int8, UInt16, Int16 or
+Float32 (which float32 holds exactly), else float64. The stretch
+parameters are still checked but do not change it.
+
+The ``stats=series`` statistics are read per request (one or two queries
+per distinct band over the series' band metadata); nothing is cached.
 
 Band statistics
 ---------------

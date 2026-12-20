@@ -83,6 +83,41 @@ its filename convention, with default None.)
 
     RASTER_TIMESERIES_FORECAST_SUFFIX = 'fc'
 
+Access to the raster views
+--------------------------
+The views in ``raster.urls`` check permission classes before anything
+else, one setting per capability. A setting that is missing, None or an
+empty list refuses every request with 403 (``{"error": "Permission
+denied."}`` from the time-series views, Django's 403 page from the others),
+and a WARNING is logged once per process naming the setting. This is the
+default: nothing is served until the project decides who may see it.
+
+=========================================  ===============================================================
+Setting                                    Views
+=========================================  ===============================================================
+``RASTER_TILE_PERMISSION_CLASSES``         ``tiles/``, ``algebra/``, ``timeseries/tiles/``,
+                                           ``timeseries/rgb/``
+``RASTER_JSON_DATA_PERMISSION_CLASSES``    ``pixel/``, ``timeseries/pixel/``, ``timeseries/dates/``
+``RASTER_LEGEND_PERMISSION_CLASSES``       ``legend``, ``legend/<id>``
+``RASTER_EXPORT_PERMISSION_CLASSES``       ``export``
+=========================================  ===============================================================
+
+Each is a list of classes, as dotted paths (or classes). A class needs a
+``has_permission(self, request, view)`` method returning True or False, as
+in Django REST Framework, so DRF's permission classes work too. Every
+listed class must allow the request. The package has ``AllowAny``,
+``IsAuthenticated`` and ``IsAdminUser`` (staff) in ``raster.permissions``.
+Unlike DRF, an empty list refuses. A string instead of a list, or a path
+that cannot be imported, raises ``ImproperlyConfigured`` (a 500) on the
+first request. The capability names match django-raster-timeseries'
+``RASTER_TIMESERIES_*_PERMISSION_CLASSES``.
+::
+
+    RASTER_TILE_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.IsAuthenticated']
+    RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_EXPORT_PERMISSION_CLASSES = ['myproject.permissions.CanExport']
+
 Parse subclasses on save
 ------------------------
 Whether saving an instance of a ``RasterLayer`` subclass (multi-table or

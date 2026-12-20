@@ -51,6 +51,15 @@ urls to your main urlconf::
         path('raster/', include('raster.urls')),
     ]
 
+The views in ``raster.urls`` refuse every request (403) until you name
+permission classes for them, one setting per kind of view (see
+:doc:`settings`, "Access to the raster views"). For data anyone may see::
+
+    RASTER_TILE_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_EXPORT_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+
 Finally, migrate your database to create the tables required by django-raster::
 
     python manage.py migrate

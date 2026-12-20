@@ -288,3 +288,34 @@ def series_band_statistics(datavar, start_date=None, end_date=None, *, band=0, a
         result['std'] = math.sqrt(max(variance, 0.0))
         result['weighting'] = 'pixels'
     return SeriesBandStatistics(**result)
+
+
+def series_band_distribution(datavar, start_date=None, end_date=None, *, band=0, area=None, fc_day=None,
+                             model=None):
+    """
+    The distribution of ``band`` (0-based) over ``timeseries_layers(...)``,
+    pooled from the stored 100-bin histograms of the layers whose parse
+    finished (``raster.stretch.BandDistribution``), or None when none has a
+    histogram with pixels. One query; no raster data is read.
+
+    Each layer's pixels are weighted as in ``series_band_statistics`` (Web
+    Mercator area: 4 ** -zoom per pixel, zoom being the parser's max zoom for
+    the layer); a layer without a known max zoom is left out. The parser's
+    histogram counts the pixels of the max-zoom tiles that fall in the
+    band's [min, max] range, so a nodata value inside that range is counted
+    as a value.
+    """
+    from raster.stretch import BandDistribution
+
+    layers = timeseries_layers(datavar, start_date, end_date, area=area, fc_day=fc_day, model=model)
+    rows = RasterLayerBandMetadata.objects.filter(
+        rasterlayer_id__in=layers.order_by().values('pk'), band=band,
+        rasterlayer__parsestatus__status=RasterLayerParseStatus.FINISHED,
+    ).values_list('hist_values', 'hist_bins', 'rasterlayer__max_zoom', 'rasterlayer__metadata__max_zoom',
+                  'rasterlayer__next_higher')
+    histograms = []
+    for counts, edges, layer_zoom, metadata_zoom, next_higher in rows:
+        zoom = _histogram_zoom(layer_zoom, metadata_zoom, next_higher)
+        if zoom is not None and counts and edges:
+            histograms.append((edges, counts, 4.0 ** -zoom))
+    return BandDistribution.from_histograms(histograms)

@@ -18,6 +18,10 @@ The ``timeseries`` branch of this fork adds:
   "Requirements" below);
 * a time-series layer model (``TimeSeriesRasterLayerMixin``) and lookup
   helpers (``raster.timeseries``);
+* time-series endpoints: tiles of a statistic over dates, colour images of
+  three bands with stretches (``timeseries/rgb``), dates and point values;
+* access control for ``raster.urls``: every view refuses requests (403)
+  until the ``RASTER_*_PERMISSION_CLASSES`` settings are set;
 * automatic parsing of ``RasterLayer`` subclasses on save;
 * band statistics computed from the pixels at parse time;
 * a Docker test harness.

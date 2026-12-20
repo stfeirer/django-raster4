@@ -249,11 +249,29 @@ class RasterLayerParser(object):
             self.hist_values.append(numpy.array(bandmeta.hist_values))
             self.hist_bins.append(numpy.array(bandmeta.hist_bins))
 
+    def check_band_datatypes(self):
+        """
+        Refuse a raster whose bands have different data types. Tiles store
+        every band in one type (band 1's, see process_quadrant), so a Float32
+        band after a Byte band would be truncated to bytes without a word.
+        """
+        bands = list(self.dataset.bands)
+        first = bands[0].datatype(as_string=True) if bands else None
+        for index, band in enumerate(bands[1:], start=2):
+            other = band.datatype(as_string=True)
+            if other != first:
+                raise RasterException(
+                    'The raster has bands of mixed data types, which tiles cannot store: band {} is {} and band 1 '
+                    'is {}. Convert every band to one type that holds all their values (gdal_translate -ot '
+                    '<type>) and upload it again.'.format(index, other[4:], first[4:]))
+
     def extract_metadata(self):
         """
         Extract and store metadata for the raster and its bands.
         """
         self.log('Extracting metadata from raster.')
+
+        self.check_band_datatypes()
 
         # Try to compute max zoom
         try:

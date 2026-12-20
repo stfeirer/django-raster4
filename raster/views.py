@@ -15,7 +15,8 @@ from django.conf import settings
 from django.contrib.gis.gdal import GDALRaster
 from django.contrib.gis.gdal.raster.const import VSI_MEM_FILESYSTEM_BASE_PATH
 from django.contrib.gis.geos import Polygon
-from django.db.models import Max, Q
+from django.core.exceptions import MultipleObjectsReturned
+from django.db.models import Max
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.template.defaultfilters import slugify
@@ -26,18 +27,63 @@ from raster.algebra.parser import RasterAlgebraParser
 from raster.const import EXPORT_MAX_PIXELS, IMG_ENHANCEMENTS, IMG_FORMATS, MAX_EXPORT_NAME_LENGTH, README_TEMPLATE
 from raster.exceptions import RasterAlgebraException, RasterException
 from raster.models import Legend, RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata
+from raster.permissions import RasterPermissionMixin
 from raster.shortcuts import get_session_colormap
 from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESIZE
 from raster.tiles.lookup import MAX_LOOKUP_ZOOM, get_raster_tile
 from raster.tiles.utils import tile_bounds, tile_index_range, tile_scale
 from raster.utils import band_data_to_image, colormap_to_rgba, pixel_value_from_point
 
+# Primary keys are positive bigints (BigAutoField); a larger number in a url
+# matches no row.
+MAX_ID = 2 ** 63 - 1
 
-class RasterView(View):
+# Latitude limit of the Web Mercator world (EPSG:3857).
+WEB_MERCATOR_MAX_LATITUDE = 85.0511287798066
+
+
+def _id_or_none(value):
+    """``value`` as a primary key (a positive int that fits a bigint), or None."""
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return None
+    return value if 0 < value <= MAX_ID else None
+
+
+def _layer_by_id_or_name(value):
+    """
+    The RasterLayer with this id, or whose file name is ``value``
+    (``rasters/<value>...``). Http404 if there is none, RasterException
+    (400) if the name matches more than one layer.
+    """
+    if '\x00' in value:
+        # PostgreSQL text cannot hold NUL; psycopg refused it with a 500.
+        raise Http404('No layer with this name.')
+    try:
+        int(value)
+    except ValueError:
+        try:
+            return get_object_or_404(RasterLayer, rasterfile__contains='rasters/' + value)
+        except MultipleObjectsReturned:
+            raise RasterException('More than one layer matches this name; use the layer id.') from None
+    layer_id = _id_or_none(value)
+    if layer_id is None:
+        raise Http404('No layer with this id.')
+    return get_object_or_404(RasterLayer, id=layer_id)
+
+
+class RasterView(RasterPermissionMixin, View):
 
     @property
     def is_pixel_request(self):
         return 'xcoord' in self.kwargs
+
+    def get_capability(self):
+        """raster.permissions capability: values at a point are data, the rest tiles."""
+        if self.capability is not None:
+            return self.capability
+        return 'json_data' if self.is_pixel_request else 'tiles'
 
     def get_colormap(self, layer=None):
         """
@@ -69,7 +115,11 @@ class RasterView(View):
 
                 # Try to get legend by id, name or from input layer
                 if isinstance(legend_input, int):
+                    if _id_or_none(legend_input) is None:
+                        raise Http404('No legend with this id.')
                     legend = get_object_or_404(Legend, id=legend_input)
+                elif '\x00' in legend_input:
+                    raise Http404('No legend with this title.')
                 else:
                     legend = Legend.objects.filter(title__iexact=legend_input).first()
                     if legend is None:
@@ -131,8 +181,9 @@ class RasterView(View):
         """
         if 'layer' not in self.kwargs:
             return None
-        # Get legend for the input layer.
-        legend = Legend.objects.filter(rasterlayer=self.kwargs.get('layer')).first()
+        # Get legend for the input layer, named in the url by id or file
+        # name (get_ids resolves either; the name itself raised ValueError).
+        legend = Legend.objects.filter(rasterlayer=self.get_ids()['x']).first()
         if legend and hasattr(legend, 'colormap'):
             return legend.colormap
         return None
@@ -142,7 +193,9 @@ class RasterView(View):
         Value range (min, max) for a continuous colormap without a ``range``:
         the stored statistics of the layer in the url, or None.
         """
-        meta = RasterLayerBandMetadata.objects.filter(rasterlayer_id=self.kwargs.get('layer')).first()
+        if 'layer' not in self.kwargs:
+            return None
+        meta = RasterLayerBandMetadata.objects.filter(rasterlayer_id=self.get_ids()['x']).first()
         if meta:
             return (meta.min, meta.max)
         return None
@@ -228,14 +281,7 @@ class RasterView(View):
             data = self.request.GET.get('layer')
         else:
             raise Http404
-        # Determine query paremeter type
-        try:
-            data = int(data)
-            query = Q(id=data)
-        except ValueError:
-            query = Q(rasterfile__contains='rasters/' + data)
-
-        return get_object_or_404(RasterLayer, query)
+        return _layer_by_id_or_name(data)
 
     @cached_property
     def max_zoom(self):
@@ -262,8 +308,7 @@ class AlgebraView(RasterView):
             try:
                 layer_id = int(data)
             except ValueError:
-                query = Q(rasterfile__contains='rasters/' + data)
-                layer_id = get_object_or_404(RasterLayer, query).id
+                layer_id = _layer_by_id_or_name(data).id
             # For TMS tile request, get the layer id from the url.
             self._layer_ids = {'x': layer_id}
         else:
@@ -386,15 +431,22 @@ class AlgebraView(RasterView):
         if 'scale' not in self.request.GET:
             return
 
-        # The scale is either a number or two numbers separated by comma.
+        # The scale is either a number (the maximum, from 0) or two numbers
+        # separated by comma (minimum, maximum).
         scale = self.request.GET.get('scale').split(',')
+        if len(scale) not in (1, 2):
+            raise RasterException('scale must be one number (max) or two (min,max).')
+        try:
+            scale = [float(value) for value in scale]
+        except ValueError:
+            raise RasterException('scale must be numbers.') from None
+        if not all(math.isfinite(value) for value in scale):
+            raise RasterException('scale must be finite numbers.')
         if len(scale) == 1:
-            scale_min = 0
-            scale_max = float(scale[0])
-        else:
-            # Get min an max scale from
-            scale_min = float(scale[0])
-            scale_max = float(scale[1])
+            scale = [0.0] + scale
+        scale_min, scale_max = scale
+        if not scale_min < scale_max:
+            raise RasterException('The scale minimum must be below its maximum.')
 
         return scale_min, scale_max
 
@@ -408,12 +460,11 @@ class AlgebraView(RasterView):
             keysplit = key.split(BAND_INDEX_SEPARATOR)
             variable = keysplit[0]
 
-            if len(keysplit) > 1:
-                band_index = int(keysplit[1])
-            else:
-                band_index = 0
-
-            band = tile.bands[band_index]
+            try:
+                band_index = int(keysplit[1]) if len(keysplit) > 1 else 0
+                band = tile.bands[band_index]
+            except (ValueError, IndexError):
+                raise RasterAlgebraException('Layer parameter has an invalid band index.') from None
             if variable == 'r':
                 red = band.data()
                 red_nodata = band.nodata_value
@@ -455,20 +506,14 @@ class AlgebraView(RasterView):
         # Get scale for the image value range.
         scale = self.get_rgb_scale()
         if scale is not None:
-            # Clip the image minimum.
-            red[red < scale[0]] = scale[0]
-            green[green < scale[0]] = scale[0]
-            blue[blue < scale[0]] = scale[0]
-
-            # Clip the image maximum.
-            red[red > scale[1]] = scale[1]
-            green[green > scale[1]] = scale[1]
-            blue[blue > scale[1]] = scale[1]
-
-            # Scale the image.
-            red = 255 * (red - scale[0]) / scale[1]
-            green = 255 * (green - scale[0]) / scale[1]
-            blue = 255 * (blue - scale[0]) / scale[1]
+            # Clip to the scale and map min..max to 0..255, in float64: in the
+            # band's own type, clipping to a fractional minimum truncated it
+            # and 255 * v wrapped around for 8-bit bands. (The scale used to
+            # divide by max, not max - min.)
+            red, green, blue = (
+                255 * (numpy.clip(band.astype('float64'), scale[0], scale[1]) - scale[0]) / (scale[1] - scale[0])
+                for band in (red, green, blue)
+            )
 
         if self.get_alpha():
             mode = 'RGBA'
@@ -481,8 +526,9 @@ class AlgebraView(RasterView):
             reshape = 3
             img_array = numpy.array((red.ravel(), green.ravel(), blue.ravel()))
 
-        # Reshape array into tile size.
-        img_array = img_array.T.reshape(WEB_MERCATOR_TILESIZE, WEB_MERCATOR_TILESIZE, reshape).astype('uint8')
+        # Reshape array into the tiles' size (RASTER_TILESIZE; it was always
+        # 256 here, a 500 for any other tile size).
+        img_array = img_array.T.reshape(red.shape[0], red.shape[1], reshape).astype('uint8')
 
         # Create image from array
         img = Image.fromarray(img_array, mode=mode)
@@ -494,13 +540,19 @@ class AlgebraView(RasterView):
 
 class LegendView(RasterView):
 
+    capability = 'legends'
+
     def get(self, request, legend_id=None):
         """
         Returns the legend for this layer as a json string. The legend is a list of
         legend entries with the attributes "name", "expression" and "color".
         """
         if legend_id:
-            # Get legend from id
+            # Get legend from id; an id that is not a number is no legend's
+            # (it raised ValueError, a 500).
+            legend_id = _id_or_none(legend_id)
+            if legend_id is None:
+                raise Http404('No legend with this id.')
             legend = get_object_or_404(Legend, id=legend_id)
         else:
             # Try to get legend from layer
@@ -513,6 +565,34 @@ class LegendView(RasterView):
 
 
 class ExportView(AlgebraView):
+
+    capability = 'export'
+
+    def get_bbox(self):
+        """
+        The ``bbox`` parameter, ``xmin,ymin,xmax,ymax`` in longitude and
+        latitude (EPSG:4326), as a polygon in Web Mercator. Latitudes beyond
+        the Web Mercator limit (about 85.05 degrees) are clamped to it.
+        RasterAlgebraException (400) for anything else than four finite
+        numbers with xmin <= xmax and ymin <= ymax within -180..180 and
+        -90..90 (it raised "String input unrecognized as WKT", a 500).
+        """
+        message = 'bbox must be xmin,ymin,xmax,ymax in degrees (longitude -180..180, latitude -90..90).'
+        values = self.request.GET.get('bbox').split(',')
+        if len(values) != 4:
+            raise RasterAlgebraException(message)
+        try:
+            xmin, ymin, xmax, ymax = (float(value) for value in values)
+        except ValueError:
+            raise RasterAlgebraException(message) from None
+        if not (all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax))
+                and -180 <= xmin <= xmax <= 180 and -90 <= ymin <= ymax <= 90):
+            raise RasterAlgebraException(message)
+        ymin, ymax = (min(max(value, -WEB_MERCATOR_MAX_LATITUDE), WEB_MERCATOR_MAX_LATITUDE) for value in (ymin, ymax))
+        bbox = Polygon.from_bbox((xmin, ymin, xmax, ymax))
+        bbox.srid = 4326
+        bbox.transform(WEB_MERCATOR_SRID)
+        return bbox
 
     def construct_raster(self, z, xmin, xmax, ymin, ymax):
         """
@@ -569,10 +649,7 @@ class ExportView(AlgebraView):
             zlevel = self.max_zoom
         # Use bounding box to compute tile range
         if self.request.GET.get('bbox', None):
-            bbox = Polygon.from_bbox(self.request.GET.get('bbox').split(','))
-            bbox.srid = 4326
-            bbox.transform(WEB_MERCATOR_SRID)
-            tile_range = tile_index_range(bbox.extent, zlevel)
+            tile_range = tile_index_range(self.get_bbox().extent, zlevel)
         else:
             # Get list of tile ranges
             layer_ranges = []

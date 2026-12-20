@@ -1,5 +1,5 @@
 from django.urls import re_path as url
-from raster.timeseries_views import TimeSeriesDatesView, TimeSeriesPixelView, TimeSeriesTileView
+from raster.timeseries_views import TimeSeriesDatesView, TimeSeriesPixelView, TimeSeriesRgbView, TimeSeriesTileView
 from raster.views import AlgebraView, ExportView, LegendView
 
 urlpatterns = [
@@ -49,6 +49,11 @@ urlpatterns = [
         r'^timeseries/tiles/(?P<datavar>[^/]+)/(?P<z>[0-9]+)/(?P<x>[0-9]+)/(?P<y>[0-9]+)\.(?P<frmt>png|jpg|tif)$',
         TimeSeriesTileView.as_view(),
         name='timeseries-tiles',
+    ),
+    url(
+        r'^timeseries/rgb/(?P<datavar>[^/]+)/(?P<z>[0-9]+)/(?P<x>[0-9]+)/(?P<y>[0-9]+)\.(?P<frmt>png|jpg|tif)$',
+        TimeSeriesRgbView.as_view(),
+        name='timeseries-rgb',
     ),
     url(
         r'^timeseries/dates/(?P<datavar>[^/]+)/?$',

@@ -24,6 +24,13 @@ INSTALLED_APPS = (
 
 RASTER_TIMESERIES_MODEL = 'tsapp.MixinLayer'
 
+# The views in raster.urls refuse every request unless these are set
+# (raster.permissions); tests/test_permissions.py covers the refusals.
+RASTER_TILE_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+RASTER_EXPORT_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.contrib.gis.db.backends.postgis',

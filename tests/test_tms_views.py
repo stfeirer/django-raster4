@@ -93,10 +93,10 @@ class RasterTmsTests(RasterTestCase):
         self.assertIsExpectedTile(response.content, 'test_tms_nonexisting_tile', frmt='tif')
 
     def test_tms_duplicated_layer_filename(self):
-        url = reverse('tms', kwargs={'z': 100, 'y': 0, 'x': 0, 'layer': 'raster.tif', 'frmt': 'png'})
-        DUPL_MSG = 'get() returned more than one RasterLayer -- it returned 2!'
-        with self.assertRaisesMessage(Exception, DUPL_MSG):
-            self.client.get(url)
+        # A name matching several layers is a 400 now (it raised
+        # MultipleObjectsReturned); see tests/test_view_fixes.py.
+        url = reverse('tms', kwargs={'z': 100, 'y': 0, 'x': 0, 'layer': 'raster', 'frmt': 'png'})
+        self.assertEqual(self.client.get(url).status_code, 400)
 
     def test_tms_existing_tile(self):
         # Get tms tile rendered with legend

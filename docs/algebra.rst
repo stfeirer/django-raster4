@@ -100,6 +100,15 @@ query would assume that the input bands have values in the range of
 
     /raster/algebra/{z}/{x}/{y}.png?layers=r=1,g=3,b=6&scale=5,10000
 
+Values are clipped to the scale and ``min..max`` is mapped to ``0..255``
+(``255 * (v - min) / (max - min)``, truncated); one number,
+``scale=10000``, means ``0..10000``. A scale that is not one or two finite
+numbers with ``min < max`` is a 400. Earlier versions divided by ``max``
+instead of ``max - min`` and, for 8-bit bands with one number, wrapped
+around above 255. For stretches over a time series (percentiles, standard
+deviations, statistics shared by all dates), see the colour endpoint in
+:doc:`timeseries`.
+
 An alpha channel can be activated by passing the ``alpha`` query parameter. The
 alpha parameter makes all the pixels transparent that have values equal to
 ``0`` in all three RGB channels.
