@@ -452,7 +452,7 @@ class TimeSeriesTileView(RasterView):
             if 'colormap' not in self.request.GET and 'legend' not in self.request.GET:
                 raise  # the default legend or grayscale failed: a server error (500, logged)
             logger.warning('A requested colormap could not be applied to a time-series tile.', exc_info=True)
-            raise RasterException('The colormap cannot be applied to this tile.') from None
+            raise RasterRequestError('The colormap cannot be applied to this tile.') from None
         return self.write_img_to_response(img, stats)
 
     def get_colormap(self, layer=None):

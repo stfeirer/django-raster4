@@ -232,8 +232,9 @@ Common rules:
   level above 31, a colormap that is not a JSON object, or a colormap or
   legend expression from the request that the renderer cannot apply) is
   answered with 400 and ``{"error": "<message>"}``, an unknown ``legend``
-  with 404 and the same JSON shape. The older raster views answer with
-  Django's plain "Bad Request" and "Not Found" pages. A renderer error with
+  with 404 and the same JSON shape. The older raster views answer a bad
+  parameter with a plain ``text/plain`` 400 holding the message, and an
+  unknown object with Django's "Not Found" page. A renderer error with
   the default legend or grayscale is not the client's fault: it is a 500,
   logged by Django; a renderer error with the request's own colormap or
   legend is also logged as a warning on ``raster.timeseries_views``.

@@ -28,7 +28,7 @@ from raster.const import (
     EXPORT_MAX_PIXELS, EXPORT_README_HIDDEN_PARAMS, IMG_ENHANCEMENTS, IMG_FORMATS, MAX_EXPORT_NAME_LENGTH,
     README_TEMPLATE
 )
-from raster.exceptions import RasterAlgebraException, RasterException, RasterRequestError
+from raster.exceptions import RasterException, RasterRequestError
 from raster.models import Legend, RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata
 from raster.permissions import RasterPermissionMixin
 from raster.shortcuts import get_session_colormap
@@ -116,7 +116,7 @@ class RasterView(RasterPermissionMixin, View):
         default colormap from the layer legend.
 
         A ``colormap`` parameter that is not a JSON object, or whose colours or
-        ``range`` cannot be read, raises RasterException (400); a legend title
+        ``range`` cannot be read, raises RasterRequestError (a plain 400); a legend title
         that matches no legend raises Http404, as an unknown legend id does.
         """
         colormap = None
@@ -179,23 +179,27 @@ class RasterView(RasterPermissionMixin, View):
         """
         The colormap of the ``colormap`` query parameter, a JSON object,
         with its colours converted to RGBA and its ``range`` (if any) to two
-        finite floats. Raises RasterException (400) when it cannot be read.
+        finite floats. Raises RasterRequestError (a plain 400) when it cannot be read.
         """
         try:
             colormap = json.loads(self.request.GET['colormap'])
         except ValueError:
-            raise RasterException('The colormap parameter is not valid JSON.')
+            raise RasterRequestError('The colormap parameter is not valid JSON.')
         if not isinstance(colormap, dict):
-            raise RasterException('The colormap parameter must be a JSON object.')
+            raise RasterRequestError('The colormap parameter must be a JSON object.')
         try:
             colormap = colormap_to_rgba(colormap)
             # Ensure colormap range is in float format.
             if 'range' in colormap:
                 colormap['range'] = (float(colormap['range'][0]), float(colormap['range'][1]))
         except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError):
-            raise RasterException('The colormap parameter has an invalid colour or range.')
+            raise RasterRequestError('The colormap parameter has an invalid colour or range.')
+        except RasterException as exc:
+            # raster.utils.hex_to_rgba refuses a malformed hex colour with
+            # RasterException ("Invalid color, ..."); here it is request input.
+            raise RasterRequestError(str(exc)) from None
         if 'range' in colormap and not all(math.isfinite(value) for value in colormap['range']):
-            raise RasterException('The colormap range must be two finite numbers.')
+            raise RasterRequestError('The colormap range must be two finite numbers.')
         return colormap
 
     def get_default_colormap(self):
@@ -236,9 +240,9 @@ class RasterView(RasterPermissionMixin, View):
                 try:
                     factor = float(self.request.GET.get(key))
                 except ValueError:
-                    raise RasterException('{} must be a number.'.format(key))
+                    raise RasterRequestError('{} must be a number.'.format(key))
                 if not math.isfinite(factor):
-                    raise RasterException('{} must be a finite number.'.format(key))
+                    raise RasterRequestError('{} must be a finite number.'.format(key))
                 img = enhancer(img).enhance(factor)
         return img
 
@@ -341,7 +345,7 @@ class AlgebraView(RasterView):
 
             # Check if layer parameter is valid
             if not len(ids) or not all('=' in idx for idx in ids):
-                raise RasterAlgebraException('Layer parameter is not valid.')
+                raise RasterRequestError('Layer parameter is not valid.')
 
             # Split id/name input pairs
             ids = [idx.split('=') for idx in ids]
@@ -350,7 +354,7 @@ class AlgebraView(RasterView):
             try:
                 ids = {idx[0]: int(idx[1]) for idx in ids}
             except ValueError:
-                raise RasterAlgebraException('Layer parameter is not valid.')
+                raise RasterRequestError('Layer parameter is not valid.')
             self._layer_ids = ids
 
         return self._layer_ids
@@ -398,7 +402,7 @@ class AlgebraView(RasterView):
             if 'r' in keys and 'g' in keys and 'b' in keys:
                 return self.get_rgb(data)
             else:
-                raise RasterAlgebraException(
+                raise RasterRequestError(
                     'Specify raster algebra formula or provide rgb layer keys.'
                 )
 
@@ -410,7 +414,7 @@ class AlgebraView(RasterView):
             # Evaluate raster algebra expression
             result = parser.evaluate_raster_algebra(data, formula)
         except:
-            raise RasterAlgebraException('Failed to evaluate raster algebra.')
+            raise RasterRequestError('Failed to evaluate raster algebra.')
 
         # For pixel value requests, return result as json.
         if self.is_pixel_request:
@@ -613,7 +617,7 @@ class ExportView(AlgebraView):
         The ``bbox`` parameter, ``xmin,ymin,xmax,ymax`` in longitude and
         latitude (EPSG:4326), as a polygon in Web Mercator. Latitudes beyond
         the Web Mercator limit (about 85.05 degrees) are clamped to it.
-        RasterAlgebraException (400) for anything else than four finite
+        RasterRequestError (a plain 400) for anything else than four finite
         numbers with xmin <= xmax and ymin <= ymax within -180..180 and
         -90..90 (it raised "String input unrecognized as WKT", a 500).
         """
@@ -681,9 +685,9 @@ class ExportView(AlgebraView):
             try:
                 zlevel = int(self.request.GET.get('zoom'))
             except ValueError:
-                raise RasterAlgebraException('Zoom level is not valid.')
+                raise RasterRequestError('Zoom level is not valid.')
             if not 0 <= zlevel <= MAX_LOOKUP_ZOOM:
-                raise RasterAlgebraException('Zoom level must be between 0 and {}.'.format(MAX_LOOKUP_ZOOM))
+                raise RasterRequestError('Zoom level must be between 0 and {}.'.format(MAX_LOOKUP_ZOOM))
         else:
             # Get highest zoom level of all input layers
             zlevel = self.max_zoom
@@ -762,7 +766,7 @@ class ExportView(AlgebraView):
         max_pixels = getattr(settings, 'RASTER_EXPORT_MAX_PIXELS', EXPORT_MAX_PIXELS)
         # The tile range is inclusive: a strip one tile wide was counted as 0 pixels.
         if WEB_MERCATOR_TILESIZE * (xmax - xmin + 1) * WEB_MERCATOR_TILESIZE * (ymax - ymin + 1) > max_pixels:
-            raise RasterAlgebraException('Export raster too large.')
+            raise RasterRequestError('Export raster too large.')
         # Construct an empty raster with the output dimensions
         result_raster = self.construct_raster(zoom, xmin, xmax, ymin, ymax)
         target = result_raster.bands[0]
@@ -783,7 +787,7 @@ class ExportView(AlgebraView):
                     # Evaluate raster algebra expression
                     tile_result = parser.evaluate_raster_algebra(data, formula)
                 except:
-                    raise RasterAlgebraException('Failed to evaluate raster algebra.')
+                    raise RasterRequestError('Failed to evaluate raster algebra.')
                 # Update nodata value on target
                 target.nodata_value = tile_result.bands[0].nodata_value
                 # Update results raster with algebra

@@ -210,6 +210,49 @@ class PlainBadRequestTests(RasterTestCase):
                 self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
                 self.assertTrue(response.content)
 
+    def test_older_400s_are_plain(self):
+        # User decision (round 3): the 400s the original views raised as
+        # RasterException / RasterAlgebraException (SuspiciousOperation) for
+        # bad request input are plain text/plain responses too, with the
+        # same messages.
+        layer = self.rasterlayer.id
+        tms, algebra, pixel = self.tile_url, self.algebra_tile_url, self.pixel_url
+
+        def export(**params):
+            return reverse('export') + '?' + urlencode(dict({'layers': 'a={}'.format(layer), 'formula': 'a'},
+                                                            **params))
+
+        cases = [
+            (tms + '?colormap=nope', 'The colormap parameter is not valid JSON.'),
+            (tms + '?' + urlencode({'colormap': '[1, 2]'}), 'The colormap parameter must be a JSON object.'),
+            (tms + '?' + urlencode({'colormap': '{"4": 5}'}), 'The colormap parameter has an invalid colour or range.'),
+            (tms + '?' + urlencode({'colormap': '{"4": "#12-45"}'}), 'Invalid color, could not convert hex to rgb.'),
+            (tms + '?' + urlencode({'colormap': '{"continuous": true, "range": [0, 1e999]}'}),
+             'The colormap range must be two finite numbers.'),
+            (tms + '?enhance_contrast=x', 'enhance_contrast must be a number.'),
+            (tms + '?enhance_sharpness=inf', 'enhance_sharpness must be a finite number.'),
+            (algebra + '?' + urlencode({'layers': 'a', 'formula': 'a'}), 'Layer parameter is not valid.'),
+            (algebra + '?' + urlencode({'layers': 'a=x', 'formula': 'a'}), 'Layer parameter is not valid.'),
+            (algebra + '?' + urlencode({'layers': 'a={}'.format(layer)}),
+             'Specify raster algebra formula or provide rgb layer keys.'),
+            (algebra + '?' + urlencode({'layers': 'a={}'.format(layer), 'formula': 'a*b'}),
+             'Failed to evaluate raster algebra.'),
+            (pixel + '?' + urlencode({'layers': 'a', 'formula': 'a'}), 'Layer parameter is not valid.'),
+            (export(zoom='abc'), 'Zoom level is not valid.'),
+            (export(zoom='32'), 'Zoom level must be between 0 and 31.'),
+            (export(bbox='0,0,45,45'), 'Export raster too large.'),
+            (export(formula='a*b'), 'Failed to evaluate raster algebra.'),
+            (export(layers='a'), 'Layer parameter is not valid.'),
+        ]
+        for url, message in cases:
+            with self.subTest(url=url):
+                # The log check alone in the block, so its failure is the one reported.
+                with self.assertNoLogs('django.security', level='ERROR'):
+                    response = self.client.get(url)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
+                self.assertEqual(response.content.decode(), message)
+
 
 def vrt(bands, source):
     """

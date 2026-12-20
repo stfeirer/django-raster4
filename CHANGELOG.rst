@@ -62,10 +62,18 @@ unreleased
 * Fixed: the url written to an export's README.txt no longer carries
   credential parameters (``api_key``, ``apikey``, ``key``, ``token``,
   ``access_token``, any case).
-* The new 400s for bad parameters in the original views (RGB scale and band
-  index, export bbox, ambiguous layer name) are plain ``text/plain``
-  responses, not SuspiciousOperation exceptions, which Django logs at ERROR
-  on ``django.security`` with the request (and mails to ADMINS).
+* BEHAVIOUR: every 400 the original views (tiles, algebra, pixel, export)
+  give for bad request input is a plain ``text/plain`` response holding the
+  message, not Django's "Bad Request (400)" HTML page: the new ones (RGB
+  scale and band index, export bbox, ambiguous layer name) and the older
+  ones (``colormap``, ``enhance_*``, ``layers``, missing formula, a formula
+  that fails, export ``zoom`` and size), with their messages unchanged. They
+  are raised as ``raster.exceptions.RasterRequestError``, not as
+  ``RasterException``/``RasterAlgebraException`` (SuspiciousOperation),
+  which Django logs at ERROR on ``django.security`` with the request (and
+  mails to ADMINS, query string and any api_key included). Parser and
+  ingest errors still raise ``RasterException``; ``raster.utils.hex_to_rgba``
+  too (the views turn it into a 400 for a ``colormap`` parameter).
 * Band histograms are now binned over the band's actual min/max instead of
   being snapped outward to whole numbers. Bands whose values sit inside a
   single integer interval -- fractions, ratios, indices, probabilities --
