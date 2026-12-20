@@ -1,4 +1,5 @@
 import math
+import operator
 
 import numpy
 
@@ -162,7 +163,15 @@ def get_raster_pixel_values(layer_ids, xcoord, ycoord, tilez, *, band=0):
     non-finite coordinate, a zoom level outside 0-31 or a negative band;
     TypeError when ``layer_ids`` is a string.
     """
-    if isinstance(band, bool) or not isinstance(band, int) or band < 0:
+    # Any integer, numpy integers included (operator.index), but not a bool
+    # or a float (review 1 F9).
+    if isinstance(band, (bool, numpy.bool_)):
+        raise ValueError('band must be a non-negative integer.')
+    try:
+        band = operator.index(band)
+    except TypeError:
+        raise ValueError('band must be a non-negative integer.') from None
+    if band < 0:
         raise ValueError('band must be a non-negative integer.')
     tilez = int(tilez)
     if tilez < 0:

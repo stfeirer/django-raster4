@@ -15,6 +15,7 @@ import math
 import shutil
 import tempfile
 import uuid
+import warnings
 from bisect import bisect_right
 from datetime import date
 from urllib.parse import urlencode
@@ -23,14 +24,16 @@ import numpy
 from PIL import Image
 
 from django.contrib.gis.gdal import GDALRaster
+from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
-from raster.models import RasterLayerBandMetadata, RasterLayerMetadata, RasterTile
+from raster.models import RasterLayerBandMetadata, RasterLayerMetadata, RasterLayerParseStatus, RasterTile
 from raster.stretch import BandDistribution, linear_stretch, stretched_to_bytes
 from raster.tiles.lookup import get_raster_pixel_values
 from raster.tiles.utils import tile_bounds, tile_scale
 from raster.timeseries import series_band_distribution
+from raster.timeseries_views import max_point_bands
 from tests.tsapp.models import MixinLayer
 
 TS = 4
@@ -64,14 +67,14 @@ RGB2_B[2, 2, 2] = NAN
 RGB2_A[2, 2, 2] = NAN   # pixel 10: band 3 in neither layer -> transparent
 
 
-def tif_bytes(bands):
+def tif_bytes(bands, datatype=2, dtype='uint16', nodata=NODATA):
     bounds = tile_bounds(X, Y, Z)
     scale = tile_scale(Z)
     rast = GDALRaster({
         'name': '/vsimem/rgb-{}.tif'.format(uuid.uuid4()), 'driver': 'GTiff', 'srid': 3857,
         'width': TS, 'height': TS, 'origin': (bounds[0], bounds[3]), 'scale': (scale, -scale),
-        'datatype': 2,
-        'bands': [{'data': numpy.where(numpy.isnan(band), NODATA, band).astype('uint16'), 'nodata_value': NODATA}
+        'datatype': datatype,
+        'bands': [{'data': numpy.where(numpy.isnan(band), nodata, band).astype(dtype), 'nodata_value': nodata}
                   for band in bands],
     })
     return bytes(rast.vsi_buffer)
@@ -137,6 +140,9 @@ def on_rounding_boundary(stretched, gamma=1.0):
 
 @override_settings(RASTER_TILESIZE=TS)
 class RgbTestCase(TestCase):
+    # The series the generic tests (StretchTests) draw, and its values.
+    DATAVAR = 'rgbs'
+    values_of = staticmethod(rgbs_values)
 
     @classmethod
     def setUpTestData(cls):
@@ -156,7 +162,8 @@ class RgbTestCase(TestCase):
                     parse('rgb2b', RGB2_B, datavar='rgb2', date=DATES[0], dataarea='b')]
         cls.rgbfc = parse('rgbfc', rgbs_values(0), datavar='rgbfc', date=DATES[0], fc_day=0)
 
-    def url(self, datavar='rgbs', z=Z, x=X, y=Y, frmt='png', **params):
+    def url(self, datavar=None, z=Z, x=X, y=Y, frmt='png', **params):
+        datavar = datavar or self.DATAVAR
         url = reverse('timeseries-rgb', kwargs={'datavar': datavar, 'z': z, 'x': x, 'y': y, 'frmt': frmt})
         return url + ('?' + urlencode(params) if params else '')
 
@@ -186,7 +193,7 @@ class RgbTestCase(TestCase):
     # Per band: the values of one date, of every date, and their histograms.
 
     def band(self, k, b):
-        return rgbs_values(k)[b - 1]
+        return self.values_of(k)[b - 1]
 
     def series_values(self, b):
         values = numpy.concatenate([self.band(k, b).ravel() for k in range(4)])
@@ -486,7 +493,6 @@ class FormatTests(RgbTestCase):
         response = self.client.get(self.url('rgb2', date=DATES[0].isoformat(), bands='1,2,3', frmt='tif'))
         rast = GDALRaster(bytes(response.content))
         with numpy.errstate(invalid='ignore'):
-            import warnings
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', RuntimeWarning)
                 expected = numpy.nanmean(numpy.stack([RGB2_A, RGB2_B]), axis=0)
@@ -571,8 +577,11 @@ class EmptyAndErrorTests(RgbTestCase):
     def test_forecast_rule(self):
         self.assertBadRequest(self.client.get(self.url('rgbfc', date=DATES[0].isoformat(), bands='1,2,3')),
                               "'fc_day' is required")
-        rgba, _ = self.get_rgba(datavar='rgbfc', fc_day='0', bands='1,2,3', stretch='linear', stats='date')
-        self.assertEqual(int(rgba[:, :, 3].max()), 255)
+        rgba, header = self.get_rgba(datavar='rgbfc', fc_day='0', bands='1,2,3', stretch='linear', stats='date')
+        # The forecast layer holds date 0's values: same limits and bytes.
+        expected, expected_header = self.get_rgba(bands='1,2,3', stretch='linear', stats='date')
+        numpy.testing.assert_array_equal(rgba, expected)
+        self.assertEqual((header['lo'], header['hi']), (expected_header['lo'], expected_header['hi']))
 
     @override_settings(RASTER_TIMESERIES_MAX_LAYERS_PER_REQUEST=1)
     def test_layer_cap(self):
@@ -597,8 +606,52 @@ class EmptyAndErrorTests(RgbTestCase):
 
     def test_limits_beyond_the_float_range_are_400(self):
         RasterLayerBandMetadata.objects.filter(rasterlayer__in=self.rgbs, band=0).update(std=1e308)
-        self.assertBadRequest(self.client.get(self.url(date=DATES[0].isoformat(), bands='1,2,3', stretch='stddev',
-                                                       n_std='10', stats='date')), 'not finite')
+        with self.assertNoLogs('raster.timeseries_views', level='WARNING'):
+            self.assertBadRequest(self.client.get(self.url(date=DATES[0].isoformat(), bands='1,2,3',
+                                                           stretch='stddev', n_std='10', stats='date')), 'not finite')
+        # Review 1 F11: without n_std the client did nothing wrong; the
+        # stored std is bad, so the server says so in its log.
+        with self.assertLogs('raster.timeseries_views', level='WARNING') as logs:
+            self.assertBadRequest(self.client.get(self.url(date=DATES[0].isoformat(), bands='1,2,3',
+                                                           stretch='stddev', stats='date')), 'not finite')
+        self.assertIn("band 1 of 'rgbs'", logs.output[0])
+
+    def test_explicit_limits_spanning_float64(self):
+        # Review 1 P5v: max - min overflowed to inf and every pixel drew black.
+        rgba, _ = self.get_rgba(bands='1,2,3', stats='explicit', min='-1.5e308', max='1.5e308')
+        drawn = rgba[..., 3] == 255
+        self.assertEqual(set(rgba[..., 0][drawn].tolist()), {128})
+
+    def test_tif_when_no_pixel_has_all_three_bands(self):
+        # Review 1 P7: the .tif was the empty RGBA tile unless some pixel had
+        # all three bands, though each band has data.
+        bands = rgbs_values(0).copy()
+        bands[1] = NAN
+        bands[1, 0, 0] = 5.0   # band 2: pixel 0 only
+        bands[0, 0, 0] = NAN   # band 1: every pixel but 0
+        content = ContentFile(tif_bytes(bands), name='rgbt.tif')
+        with override_settings(MEDIA_ROOT=self.media_root), self.captureOnCommitCallbacks(execute=True):
+            MixinLayer.objects.create(name='rgbt', datatype='co', rasterfile=content, max_zoom=Z,
+                                      datavar='rgbt', date=DATES[0])
+        response = self.client.get(self.url('rgbt', frmt='tif', date=DATES[0].isoformat(), bands='1,2,3'))
+        self.assertEqual(response.status_code, 200)
+        rast = GDALRaster(bytes(response.content))
+        self.assertEqual((len(rast.bands), rast.width), (3, TS))
+        numpy.testing.assert_array_equal(rast.bands[1].data(), bands[1].astype('float32'))
+        # The PNG has no pixel to draw: the empty tile.
+        png = self.client.get(self.url('rgbt', date=DATES[0].isoformat(), bands='1,2,3'))
+        self.assertEqual(Image.open(io.BytesIO(png.content)).size, (256, 256))
+
+    def test_smallest_band_count_of_the_date(self):
+        # Review 1 G2: a one-band layer on the date limits bands to 1.
+        content = ContentFile(tif_bytes(rgbs_values(0)[:1]), name='rgbs-one.tif')
+        with override_settings(MEDIA_ROOT=self.media_root), self.captureOnCommitCallbacks(execute=True):
+            MixinLayer.objects.create(name='rgbs-one', datatype='co', rasterfile=content, max_zoom=Z,
+                                      datavar='rgbs', date=DATES[0], dataarea='other')
+        dates = json.loads(self.client.get(reverse('timeseries-dates', kwargs={'datavar': 'rgbs'})).content)
+        self.assertEqual(dates['numbands'], 1)
+        self.assertBadRequest(self.client.get(self.url(date=DATES[0].isoformat(), bands='1,2,3')),
+                              "'bands' must be between 1 and 1")
 
     def test_png_responses_name_the_stretch(self):
         _, header = self.get_rgba(bands='1,2,3', stretch='stddev', n_std='1', stats='date', gamma='1,2,1')
@@ -673,6 +726,26 @@ class PixelBandsTests(RgbTestCase):
                     self.assertEqual(response.status_code, 400)
                     self.assertIn("'bands'", json.loads(response.content)['error'])
 
+    def test_band_cap(self):
+        # User decision (review 1 F8): one query per band, so the number of
+        # bands is capped (RASTER_TIMESERIES_MAX_POINT_BANDS, default 16).
+        self.assertEqual(self.pixel(0, 1, bands='all').status_code, 200)
+        with self.settings(RASTER_TIMESERIES_MAX_POINT_BANDS=2):
+            response = self.pixel(0, 1, bands='all')
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('RASTER_TIMESERIES_MAX_POINT_BANDS', json.loads(response.content)['error'])
+            # Band 1 alone is one query whatever the cap.
+            self.assertEqual(self.pixel(0, 1).status_code, 200)
+        with self.settings(RASTER_TIMESERIES_MAX_POINT_BANDS=3):
+            self.assertEqual(self.pixel(0, 1, bands='all').status_code, 200)
+        for value in (0, -1, '16', True, 2.5):
+            with self.subTest(value=value), self.settings(RASTER_TIMESERIES_MAX_POINT_BANDS=value):
+                with self.assertRaises(ImproperlyConfigured):
+                    self.pixel(0, 1, bands='all')
+
+    def test_default_band_cap_is_16(self):
+        self.assertEqual(max_point_bands(), 16)
+
 
 class DatesNumbandsTests(RgbTestCase):
 
@@ -708,6 +781,14 @@ class SeriesDistributionTests(RgbTestCase):
                                pooled_quantile(0.5, histograms[1:]), places=9)
         self.assertIsNone(series_band_distribution('rgbs', band=7))
 
+    def test_only_finished_layers(self):
+        # Review 1 G3.
+        RasterLayerParseStatus.objects.filter(rasterlayer_id=self.rgbs[0].pk).update(
+            status=RasterLayerParseStatus.FAILED)
+        histograms = [layer_histogram(rgbs_values(k)[0]) for k in range(1, 4)]
+        self.assertAlmostEqual(series_band_distribution('rgbs', band=0).quantile(0.5),
+                               pooled_quantile(0.5, histograms), places=9)
+
 
 class AlgebraRgbTests(RgbTestCase):
     """The algebra view's RGB mode on the 3-band fixture (bands are 0-based there: r:2 is band 3)."""
@@ -739,9 +820,14 @@ class PixelLookupBandTests(RgbTestCase):
             self.assertEqual(got, {pk: rgbs_values(k)[band, 1, 2] for k, pk in enumerate(ids)})
         self.assertEqual(get_raster_pixel_values(ids, point[0], point[1], Z),
                          get_raster_pixel_values(ids, point[0], point[1], Z, band=0))
-        for band in (-1, True, 1.0, '1'):
+        for band in (-1, True, 1.0, '1', numpy.int64(-1), numpy.bool_(True)):
             with self.subTest(band=band), self.assertRaises(ValueError):
                 get_raster_pixel_values(ids, point[0], point[1], Z, band=band)
+        # Review 1 P8: numpy integers are integers.
+        for band in (numpy.int64(1), numpy.int32(2), numpy.uint8(0)):
+            with self.subTest(band=band):
+                self.assertEqual(get_raster_pixel_values(ids, point[0], point[1], Z, band=band),
+                                 get_raster_pixel_values(ids, point[0], point[1], Z, band=int(band)))
 
 
 class BandDistributionTests(SimpleTestCase):
@@ -788,3 +874,116 @@ class BandDistributionTests(SimpleTestCase):
 
     def test_linear_with_equal_limits_is_mid_grey(self):
         numpy.testing.assert_array_equal(linear_stretch(numpy.array([1.0, 2.0, 3.0]), 2.0, 2.0), [0.0, 0.5, 1.0])
+
+    def test_linear_span_beyond_float64(self):
+        # Review 1 P5u: high - low overflowed to inf (s = 0, black) with a warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            stretched = linear_stretch(numpy.array([[-0.9e308, 0.0, 0.9e308]]), -1.5e308, 1.5e308)
+        numpy.testing.assert_allclose(stretched, [[0.2, 0.5, 0.8]])
+        self.assertEqual(stretched_to_bytes(stretched, 1.0).tolist(), [[51, 128, 204]])
+
+    def test_near_point_mass_next_to_a_wide_histogram(self):
+        # Review 1 P6: a band constant at 1e-12 (parser bins 2e-18 wide) has a
+        # density of 3e22 per unit; summing it with a [0, 1] band's density
+        # lost the [0, 1] band entirely (CDF ~1.0 at 0.5).
+        a = numpy.linspace(1e-12 - 1e-18, 1e-12 + 1e-18, 101)
+        b = numpy.linspace(0.0, 1.0, 101)
+        dist = BandDistribution.from_histograms([(a, [655] * 100, 1.0), (b, [655] * 100, 1.0)])
+        numpy.testing.assert_allclose(dist.cdf(numpy.array([0.5, 0.9])), [0.75, 0.95], atol=1e-6)
+        self.assertAlmostEqual(dist.quantile(0.75), 0.5, places=6)
+        # The point mass still holds half the pixels, at (about) 1e-12.
+        self.assertAlmostEqual(dist.quantile(0.25), 1e-12, delta=1e-9)
+
+    def test_quantile_is_monotonic_next_to_0_and_1(self):
+        # Review 1 F6: within 1e-12 of 0 or 1 the quantile could step back
+        # (clip=0,1e-10 gave lo > hi). One pixel against 1e13 pixels.
+        for histograms in ([([0.0, 1.0], [1], 1.0), ([1.0, 2.0], [10 ** 13], 1.0)],
+                           [([0.0, 1.0], [10 ** 13], 1.0), ([1.0, 2.0], [1], 1.0)]):
+            dist = BandDistribution.from_histograms(histograms)
+            qs = [0.0, 1e-15, 5e-14, 1e-13, 1e-12, 2e-12, 1e-11, 0.5, 1 - 1e-11, 1 - 2e-12, 1 - 1e-12,
+                  1 - 1e-13, 1 - 5e-14, 1.0]
+            got = [dist.quantile(q) for q in qs]
+            with self.subTest(histograms=histograms):
+                self.assertEqual(got, sorted(got))
+
+
+INT16_NODATA = -32768
+
+
+def rgbi_values(k):
+    """Series 'rgbi' (Int16, negative values): bands (3, 4, 4) of date k, NaN where nodata."""
+    i = numpy.arange(16, dtype='float64')
+    bands = numpy.stack([-400 + 37 * i + 23 * k, -(i * i) + 40 * k - 10, 300 - 45 * i + 17 * k])
+    bands[1, 0] = NAN
+    if k == 1:
+        bands[0, 5] = NAN
+    if k == 3:
+        bands[2, 9] = NAN
+    return bands.reshape(3, 4, 4)
+
+
+class Int16StretchTests(StretchTests):
+    """Every stretch test again on an Int16 series with negative values (review 1: UInt16 only)."""
+    DATAVAR = 'rgbi'
+    values_of = staticmethod(rgbi_values)
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.rgbi = []
+        for k, day in enumerate(DATES):
+            content = ContentFile(tif_bytes(rgbi_values(k), datatype=3, dtype='int16', nodata=INT16_NODATA),
+                                  name='rgbi{}.tif'.format(k))
+            with override_settings(MEDIA_ROOT=cls.media_root), cls.captureOnCommitCallbacks(execute=True):
+                cls.rgbi.append(MixinLayer.objects.create(name='rgbi{}'.format(k), datatype='co',
+                                                          rasterfile=content, max_zoom=Z, datavar='rgbi', date=day))
+
+    def test_negative_values_are_stored(self):
+        for k, layer in enumerate(self.rgbi):
+            tile = RasterTile.objects.get(rasterlayer=layer, tilez=Z)
+            self.assertEqual(tile.rast.bands[1].datatype(as_string=True), 'GDT_Int16')
+            for b in (1, 2, 3):
+                values = self.band(k, b)
+                numpy.testing.assert_array_equal(tile.rast.bands[b - 1].data(),
+                                                 numpy.where(numpy.isnan(values), INT16_NODATA, values))
+                meta = RasterLayerBandMetadata.objects.get(rasterlayer=layer, band=b - 1)
+                self.assertEqual((meta.min, meta.max), (numpy.nanmin(values), numpy.nanmax(values)))
+        self.assertLess(self.series_values(2).max(), 120)
+        self.assertLess(self.series_values(1).min(), 0)
+
+
+class NodataInRangeTests(RgbTestCase):
+    """
+    A nodata value inside the band's [min, max]: the pixels are transparent,
+    min and max leave them out, but the parser's histogram counts them as
+    values (documented in docs/timeseries.rst), and so do the percentiles.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        i = numpy.arange(16, dtype='float64')
+        # Band 1 holds 50 at pixel 5: the nodata value, between 0 and 150.
+        cls.raw = numpy.stack([10 * i, 10 * i + 1, 10 * i + 2]).reshape(3, 4, 4)
+        content = ContentFile(tif_bytes(cls.raw, nodata=50), name='rgbn.tif')
+        with override_settings(MEDIA_ROOT=cls.media_root), cls.captureOnCommitCallbacks(execute=True):
+            cls.rgbn = MixinLayer.objects.create(name='rgbn', datatype='co', rasterfile=content, max_zoom=Z,
+                                                 datavar='rgbn', date=DATES[0])
+
+    def test_nodata_inside_the_range(self):
+        meta = RasterLayerBandMetadata.objects.get(rasterlayer=self.rgbn, band=0)
+        self.assertEqual((meta.min, meta.max), (0.0, 150.0))
+        self.assertEqual(sum(meta.hist_values), 16)   # the nodata pixel included
+        rgba, header = self.get_rgba(datavar='rgbn', bands='1,2,3', stretch='linear', stats='date')
+        self.assertEqual(rgba[1, 1, 3], 0)            # pixel 5
+        self.assertEqual(int((rgba[..., 3] == 0).sum()), 1)
+        self.assertEqual(header['lo'][0], 0.0)
+        self.assertEqual(header['hi'][0], 150.0)
+        _, header = self.get_rgba(datavar='rgbn', bands='1,2,3', stretch='percentile', clip='10,60', stats='date')
+        edges = numpy.histogram([], range=(0.0, 150.0), bins=100)[1]
+        counted = [(list(edges), list(numpy.histogram(self.raw[0].ravel(), bins=edges)[0]))]
+        self.assertAlmostEqual(header['lo'][0], pooled_quantile(0.10, counted), places=9)
+        self.assertAlmostEqual(header['hi'][0], pooled_quantile(0.60, counted), places=9)
+        valid_only = [layer_histogram(numpy.where(self.raw[0] == 50, NAN, self.raw[0]))]
+        self.assertNotAlmostEqual(header['hi'][0], pooled_quantile(0.60, valid_only), places=3)

@@ -159,11 +159,14 @@ Endpoints
 ``raster.urls`` has four time-series endpoints for the model named in
 ``RASTER_TIMESERIES_MODEL``: tiles of a statistic, colour images of three
 bands, dates, and values at a point. Like the other raster urls they refuse
-every request (403, ``{"error": "Permission denied."}``) until the project
-sets the permission settings (:doc:`settings`, "Access to the raster
-views"): tiles and colour images need ``RASTER_TILE_PERMISSION_CLASSES``,
-dates and points ``RASTER_JSON_DATA_PERMISSION_CLASSES``. The check comes
-before anything else. Shown under the ``/raster/`` prefix used in
+every request (``403 {"detail": "Authentication credentials were not
+provided."}``) until the project sets the permission settings
+(:doc:`settings`, "Access to the raster views"): tiles and colour images as
+PNG or JPEG need ``RASTER_TILE_PERMISSION_CLASSES``, their ``.tif`` (raw
+data) ``RASTER_EXPORT_PERMISSION_CLASSES``, points
+``RASTER_JSON_DATA_PERMISSION_CLASSES`` and dates
+``RASTER_DISCOVERY_PERMISSION_CLASSES``. The check comes before anything
+else. Shown under the ``/raster/`` prefix used in
 :doc:`installation`. While ``RASTER_TIMESERIES_MODEL`` is unset or empty they
 answer 404 (``{"error": "Time-series endpoints are not configured."}``).
 
@@ -339,8 +342,10 @@ nodata skipped); ``values`` replaces ``value``::
 and with ``stat`` the response is ``{"stat": "mean", "values": [...],
 "counts": [...]}``, one statistic and one count of dates per band. A date's
 list is as long as its layers' band count (``RasterLayerMetadata.numbands``,
-1 if unknown). Each band costs one more database query. Any other value of
-``bands`` is a 400; without it the output is unchanged.
+1 if unknown). Each band costs one more database query, so layers with more
+bands than ``RASTER_TIMESERIES_MAX_POINT_BANDS`` (default 16, provisional)
+are refused with 400. Any other value of ``bands`` is a 400; without it the
+output is unchanged.
 
 Colour images of three bands
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -407,6 +412,11 @@ come from the statistics the parser stores per layer and band
   date, in every area and at every lead day. Minimum and maximum are the
   extremes of the layers' stored ones, mean and standard deviation are
   pooled as in ``series_band_statistics`` (weighted by Web Mercator area).
+  This assumes band k means the same thing in every layer of the
+  ``datavar`` (the same sensor band, scale and offset): if layers of one
+  ``datavar`` come from sensors with a different band order or scaling,
+  the pooled statistics mix unlike values; use ``stats=date`` or a
+  ``datavar`` per sensor.
 * ``date``: the layers drawn (this date, ``area`` and ``fc_day``), pooled
   the same way; colours then differ between dates.
 * ``explicit``: ``min`` and ``max`` per channel, with ``stretch=linear``
@@ -423,7 +433,15 @@ value. A layer without a stored statistic the stretch needs is left out;
 when no layer has one the request is a 400 that names the band (for
 instance layers parsed before mean and std were computed from the pixels
 may store -9999 there, see `Band statistics`_; use ``stretch=linear`` or
-``percentile``, or ``stats=explicit``).
+``percentile``, or ``stats=explicit``). Stretch limits that are not finite
+numbers (``mean + n_std * std`` beyond the float range) are a 400 too;
+without ``n_std`` in the request that can only come from a bad stored
+std, so it is also logged as a WARNING on ``raster.timeseries_views``.
+
+A histogram narrower than 1e-9 of the pooled value range (a near-constant
+band) is pooled as one bin of that width around its centre, which keeps the
+sum numerically stable; percentiles within 1e-12 of 0 or 1 are taken as 0
+or 1.
 
 Pixels where any of the three bands is nodata (or NaN or infinite, after
 the layers of the date are averaged) are transparent in PNG and black in
@@ -436,7 +454,13 @@ JPEG. PNG and JPEG responses have a ``stretch`` header, the JSON
 layers of the date averaged), as a georeferenced 3-band GeoTIFF with NaN as
 nodata: float32 when every source band is Byte, Int8, UInt16, Int16 or
 Float32 (which float32 holds exactly), else float64. The stretch
-parameters are still checked but do not change it.
+parameters are still checked but do not change it. A pixel is nodata (NaN)
+only in the bands that have none there, so the ``.tif`` has data wherever
+any of the three bands has; without any, it is the empty tile. ``.tif``
+needs ``RASTER_EXPORT_PERMISSION_CLASSES``, not the tile setting.
+
+Unknown ``datavar``, a date without layers, or a tile outside the data:
+the transparent empty tile (200), as for the statistic tiles.
 
 The ``stats=series`` statistics are read per request (one or two queries
 per distinct band over the series' band metadata); nothing is cached.

@@ -8,30 +8,40 @@ Capability     Setting                                      Views
 =============  ===========================================  ==========================================
 ``tiles``      ``RASTER_TILE_PERMISSION_CLASSES``           ``tiles/``, ``algebra/``,
                                                             ``timeseries/tiles/``, ``timeseries/rgb/``
-``json_data``  ``RASTER_JSON_DATA_PERMISSION_CLASSES``      ``pixel/``, ``timeseries/pixel/``,
-                                                            ``timeseries/dates/``
+                                                            as PNG or JPEG
+``export``     ``RASTER_EXPORT_PERMISSION_CLASSES``         ``export``, and every ``.tif`` (raw data)
+                                                            of the four tile urls above
+``json_data``  ``RASTER_JSON_DATA_PERMISSION_CLASSES``      ``pixel/``, ``timeseries/pixel/``
+``discovery``  ``RASTER_DISCOVERY_PERMISSION_CLASSES``      ``timeseries/dates/``
 ``legends``    ``RASTER_LEGEND_PERMISSION_CLASSES``         ``legend``, ``legend/<id>``
-``export``     ``RASTER_EXPORT_PERMISSION_CLASSES``         ``export``
 =============  ===========================================  ==========================================
 
-Each setting is a list of permission classes, as dotted paths (or the
-classes themselves). A class needs one method, as in Django REST
-Framework, so DRF's own classes work too::
+The design follows django-raster-timeseries' ``raster_timeseries.permissions``
+(same capability names, ``RASTER_TIMESERIES_*`` there):
 
-    class MyPermission:
-        def has_permission(self, request, view) -> bool: ...
+* Each setting is a list of permission classes, as dotted paths (or the
+  classes themselves), with one method, as in Django REST Framework::
 
-Every listed class must allow the request. A setting that is missing, None
-or empty refuses every request: name ``raster.permissions.AllowAny`` to
-make a capability public. (DRF treats an empty list as "allow"; here it
-does not, so a project that mounts ``raster.urls`` without thinking about
-access serves nothing.) The capability names match django-raster-timeseries'
-``RASTER_TIMESERIES_*_PERMISSION_CLASSES``.
+      class MyPermission:
+          def has_permission(self, request, view) -> bool: ...
+
+  Every listed class must allow the request. ``request`` is Django's
+  HttpRequest, not DRF's Request: a DRF class works only if it reads
+  what an HttpRequest has (``request.user``, ``request.META``,
+  ``request.method``), not ``request.auth`` or ``request.query_params``.
+* A setting that is missing, None or empty refuses every request: name
+  ``raster.permissions.AllowAny`` to make a capability public. (DRF treats
+  an empty list as "allow"; here it does not, so a project that mounts
+  ``raster.urls`` without thinking about access serves nothing.) The
+  first refusal per capability and process logs a WARNING naming the
+  setting, and the system check ``raster.W001`` lists every unset one.
+* A refusal is ``403 {"detail": "Authentication credentials were not
+  provided."}`` (JSON), the body django-nginx's views send, on every view.
 """
 import logging
 
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured, PermissionDenied
+from django.core.exceptions import ImproperlyConfigured
 from django.http import JsonResponse
 from django.utils.module_loading import import_string
 
@@ -42,9 +52,11 @@ CAPABILITY_SETTINGS = {
     'json_data': 'RASTER_JSON_DATA_PERMISSION_CLASSES',
     'legends': 'RASTER_LEGEND_PERMISSION_CLASSES',
     'export': 'RASTER_EXPORT_PERMISSION_CLASSES',
+    'discovery': 'RASTER_DISCOVERY_PERMISSION_CLASSES',
 }
 
-DENIED_MESSAGE = 'Permission denied.'
+#: django-nginx's 403 body (and django-raster-timeseries'), for every refusal.
+FORBIDDEN_DETAIL = 'Authentication credentials were not provided.'
 
 # Capabilities whose missing setting has been logged (once per process).
 _warned = set()
@@ -73,11 +85,22 @@ class IsAdminUser:
         return bool(user is not None and user.is_staff)
 
 
+def forbidden_response():
+    """The 403 every view in raster.urls sends when a request is refused."""
+    return JsonResponse({'detail': FORBIDDEN_DETAIL}, status=403)
+
+
+def unconfigured_capabilities():
+    """Capabilities whose setting is missing, None or empty (every request refused)."""
+    return [capability for capability, name in CAPABILITY_SETTINGS.items() if not getattr(settings, name, None)]
+
+
 def permission_classes(capability):
     """
     The classes named in the capability's setting; an empty list when it is
     missing, None or empty. ImproperlyConfigured for a string instead of a
-    list, or a path that cannot be imported.
+    list, or a path that cannot be imported (raised on every request until
+    the setting is fixed).
     """
     name = CAPABILITY_SETTINGS[capability]
     value = getattr(settings, name, None)
@@ -113,19 +136,15 @@ def has_permission(capability, request, view):
 class RasterPermissionMixin:
     """
     Checks the view's capability (``get_capability()``, by default the
-    ``capability`` attribute) before dispatching. A refused request gets
-    403: ``{"error": "Permission denied."}`` when ``json_errors`` is set (the
-    time-series views), else Django's PermissionDenied page.
+    ``capability`` attribute) before dispatching; a refused request gets
+    ``forbidden_response()``.
     """
     capability = None
-    json_errors = False
 
     def get_capability(self):
         return self.capability
 
     def dispatch(self, request, *args, **kwargs):
         if not has_permission(self.get_capability(), request, self):
-            if self.json_errors:
-                return JsonResponse({'error': DENIED_MESSAGE}, status=403)
-            raise PermissionDenied(DENIED_MESSAGE)
+            return forbidden_response()
         return super().dispatch(request, *args, **kwargs)

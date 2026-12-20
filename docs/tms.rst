@@ -21,6 +21,13 @@ returning a tile in png format of the layer with ID ``pk=23`` at zoom level
 __ http://openlayers.org/
 __ http://leafletjs.com/
 
+Instead of the id, ``layer_id`` may be the layer's stored file name without
+the ``rasters/`` folder, exactly: ``raster.tif`` names the layer whose file is
+``rasters/raster.tif`` or ``rasters/raster.tif.zip``. The match is exact and
+case-sensitive (an earlier version matched any file name starting with the
+text, which let file names be guessed one character at a time). An unknown
+name is a 404, a name that matches two layers a 400.
+
 By default, the tiles are rendered using simple grayscale. To apply a custom
 colormap, a  :class:`Legend` needs to be assigned to the layer. Raster layers
 have an optional foreign key to a Legend object, which can be set through the

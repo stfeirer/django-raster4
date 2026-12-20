@@ -15,20 +15,32 @@ unreleased
   three bands unstretched. See ``docs/timeseries.rst``.
 * NEW: ``timeseries/pixel/...?bands=all`` returns every band's value per
   date (``values``) or per statistic (``values``, ``counts``); without it
-  the output is unchanged. ``get_raster_pixel_values(..., band=0)``.
+  the output is unchanged. At most ``RASTER_TIMESERIES_MAX_POINT_BANDS``
+  bands (default 16, provisional; more is a 400).
+  ``get_raster_pixel_values(..., band=0)`` (any integer, numpy included).
 * NEW: the dates endpoint reports ``numbands``.
 * BEHAVIOUR (access): the views in ``raster.urls`` refuse every request with
-  403 unless the project sets ``RASTER_TILE_PERMISSION_CLASSES``,
-  ``RASTER_JSON_DATA_PERMISSION_CLASSES``, ``RASTER_LEGEND_PERMISSION_CLASSES``
-  and ``RASTER_EXPORT_PERMISSION_CLASSES`` (lists of permission classes with
+  ``403 {"detail": "Authentication credentials were not provided."}`` unless
+  the project sets the permission setting of the view's capability:
+  ``RASTER_TILE_PERMISSION_CLASSES`` (PNG/JPEG tiles),
+  ``RASTER_EXPORT_PERMISSION_CLASSES`` (``export`` and every ``.tif``),
+  ``RASTER_JSON_DATA_PERMISSION_CLASSES`` (point values),
+  ``RASTER_DISCOVERY_PERMISSION_CLASSES`` (``timeseries/dates``) and
+  ``RASTER_LEGEND_PERMISSION_CLASSES`` (lists of permission classes with
   ``has_permission(request, view)``; ``raster.permissions.AllowAny`` makes a
-  capability public; an empty list refuses). Before, they had no access
-  control. A project that mounts ``raster.urls`` must add the settings when
-  it upgrades, or every raster url answers 403.
+  capability public; an empty list refuses). Same design as
+  django-raster-timeseries. Before, they had no access control. A project
+  that mounts ``raster.urls`` must add the settings when it upgrades, or
+  every raster url answers 403. The system check ``raster.W001`` lists unset
+  settings (a project that does not mount ``raster.urls`` can silence it).
 * BEHAVIOUR (parser): a raster whose bands have different data types fails
   to parse with "The raster has bands of mixed data types ..." (status
   FAILED). Before, every band was stored in band 1's type, so a Float32
   band after a Byte band was silently truncated.
+* BEHAVIOUR: ``tiles/<file name>/...`` and ``legend?layer=<file name>``
+  match the stored file name exactly (``rasters/<name>`` or
+  ``rasters/<name>.zip``). Before, any file name starting with the text
+  matched, which let names be guessed one character at a time.
 * Fixed: the algebra view's RGB ``scale=min,max`` divided by ``max`` instead
   of ``max - min``; ``scale=max`` wrapped around above 255 for 8-bit bands;
   a fractional minimum was truncated in integer bands; a scale that is not
@@ -45,6 +57,15 @@ unreleased
   unrecognized as WKT" (500); it now needs four finite numbers
   ``xmin,ymin,xmax,ymax`` within -180..180 / -90..90 with min <= max (else
   400); latitudes beyond the Web Mercator limit are clamped to it.
+* Fixed: ``export`` counted its tile range one tile short in each direction,
+  so a strip one tile wide passed ``RASTER_EXPORT_MAX_PIXELS`` as 0 pixels.
+* Fixed: the url written to an export's README.txt no longer carries
+  credential parameters (``api_key``, ``apikey``, ``key``, ``token``,
+  ``access_token``, any case).
+* The new 400s for bad parameters in the original views (RGB scale and band
+  index, export bbox, ambiguous layer name) are plain ``text/plain``
+  responses, not SuspiciousOperation exceptions, which Django logs at ERROR
+  on ``django.security`` with the request (and mails to ADMINS).
 * Band histograms are now binned over the band's actual min/max instead of
   being snapped outward to whole numbers. Bands whose values sit inside a
   single integer interval -- fractions, ratios, indices, probabilities --

@@ -59,6 +59,7 @@ permission classes for them, one setting per kind of view (see
     RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
     RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
     RASTER_EXPORT_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_DISCOVERY_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
 
 Finally, migrate your database to create the tables required by django-raster::
 

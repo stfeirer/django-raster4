@@ -44,7 +44,7 @@ from django.db.models import Min
 from django.http import Http404, HttpResponse, JsonResponse
 from django.views.generic import View
 from raster.const import IMG_FORMATS
-from raster.exceptions import RasterAlgebraException, RasterException
+from raster.exceptions import RasterAlgebraException, RasterException, RasterRequestError
 from raster.models import Legend, RasterLayerParseStatus
 from raster.permissions import RasterPermissionMixin
 from raster.stretch import linear_stretch, stretched_to_bytes
@@ -66,6 +66,11 @@ MAX_POINT_LAYERS_SETTING = 'RASTER_TIMESERIES_MAX_POINT_LAYERS'
 # Provisional: not measured. The point endpoint reads one pixel per layer in
 # the database, which still reads each layer's tile from disk.
 DEFAULT_MAX_POINT_LAYERS = 1000
+
+MAX_POINT_BANDS_SETTING = 'RASTER_TIMESERIES_MAX_POINT_BANDS'
+# Provisional (user decision, review 1 F8): bands=all reads one band per
+# database query.
+DEFAULT_MAX_POINT_BANDS = 16
 
 FORECAST_SUFFIX_SETTING = 'RASTER_TIMESERIES_FORECAST_SUFFIX'
 # django-nginx's FORECAST_SUFFIX (RasterApp/forecast.py). The
@@ -118,6 +123,11 @@ def max_layers_per_request():
 def max_point_layers():
     """The ``RASTER_TIMESERIES_MAX_POINT_LAYERS`` setting (default 1000)."""
     return _positive_int_setting(MAX_POINT_LAYERS_SETTING, DEFAULT_MAX_POINT_LAYERS)
+
+
+def max_point_bands():
+    """The ``RASTER_TIMESERIES_MAX_POINT_BANDS`` setting (default 16, provisional)."""
+    return _positive_int_setting(MAX_POINT_BANDS_SETTING, DEFAULT_MAX_POINT_BANDS)
 
 
 def forecast_suffix():
@@ -375,12 +385,10 @@ class TimeSeriesTileView(RasterView):
     ``store`` and ``entries``, and the image enhancements.
     """
 
-    json_errors = True
-
     def get(self, request, datavar, z, x, y, frmt):
         try:
             return self.render(datavar, z, x, y)
-        except (TimeSeriesParameterError, RasterException, RasterAlgebraException) as exc:
+        except (TimeSeriesParameterError, RasterException, RasterAlgebraException, RasterRequestError) as exc:
             return _bad_request(exc)
         except Http404 as exc:
             return _not_found(exc)
@@ -594,6 +602,7 @@ class RgbParameters:
             if not n_std[0] > 0:
                 raise TimeSeriesParameterError("'n_std' must be a positive number.")
         self.n_std = n_std[0] if n_std is not None else DEFAULT_N_STD
+        self.n_std_given = n_std is not None
 
         gamma = _numbers(request, 'gamma', (1, 3), 'one positive number, or three (R,G,B)')
         if gamma is not None and not all(value > 0 for value in gamma):
@@ -669,12 +678,18 @@ class TimeSeriesRgbView(TimeSeriesTileView):
         by_band = {band: found[0] if len(found) == 1 else time_statistic(numpy.stack(found), 'mean')
                    for band, found in arrays.items()}
         values = numpy.stack([by_band[band] for band in bands])
-        valid = numpy.isfinite(values).all(axis=0)
-        if not valid.any():
-            return self.empty_tile()
+        finite = numpy.isfinite(values)
 
         if self.kwargs.get('frmt') == 'tif':
+            # Raw bands: any value is data, even where another band has none
+            # (review 1 F7: the empty tile unless a pixel had all three).
+            if not finite.any():
+                return self.empty_tile()
             return self.rgb_tif_response(values, reference, datatypes)
+
+        valid = finite.all(axis=0)
+        if not valid.any():
+            return self.empty_tile()
 
         self.params, self.date_scope = params, (params.date, self.area, self.fc_day)
         self._statistics, self._distributions = {}, {}
@@ -735,6 +750,12 @@ class TimeSeriesRgbView(TimeSeriesTileView):
             limits = (distribution.quantile(params.clip[0] / 100.0), distribution.quantile(params.clip[1] / 100.0))
         if not all(math.isfinite(limit) for limit in limits):
             # e.g. mean + n_std * std beyond the float range.
+            if params.stretch == 'stddev' and not params.n_std_given:
+                # The client chose nothing that could cause this: the stored
+                # std is bad, a data problem the server should hear about
+                # (review 1 F11).
+                logger.warning("Stretch limits for band %s of '%s' are not finite with the default n_std: the "
+                               "stored mean/std are %r/%r.", band, self.datavar, stats.mean, stats.std)
             raise TimeSeriesParameterError('The stretch limits for band {} are not finite numbers.'.format(band))
         return linear_stretch(values, *limits), limits
 
@@ -799,8 +820,7 @@ class TimeSeriesDatesView(RasterPermissionMixin, View):
     refused for any other, as in django-nginx's get-dates).
     """
 
-    capability = 'json_data'
-    json_errors = True
+    capability = 'discovery'
 
     def get(self, request, datavar):
         try:
@@ -860,7 +880,6 @@ class TimeSeriesPixelView(RasterPermissionMixin, View):
     """
 
     capability = 'json_data'
-    json_errors = True
 
     def get(self, request, datavar, xcoord, ycoord):
         try:
@@ -928,10 +947,16 @@ class TimeSeriesPixelView(RasterPermissionMixin, View):
         """
         ``bands=all``: the series' values of every band at the point, read
         per band (one query each) for the layers that have it, then grouped
-        and reduced as band 1's are.
+        and reduced as band 1's are. More bands than
+        ``RASTER_TIMESERIES_MAX_POINT_BANDS`` are refused (400).
         """
+        cap, count = max_point_bands(), max(numbands.values(), default=0)
+        if count > cap:
+            raise TimeSeriesParameterError(
+                'The layers have {} bands; bands=all reads at most {} ({}).'.format(count, cap,
+                                                                                 MAX_POINT_BANDS_SETTING))
         values = []
-        for band in range(max(numbands.values(), default=0)):
+        for band in range(count):
             ids = [row[0] for row in rows if numbands[row[0]] > band]
             try:
                 values.append(get_raster_pixel_values(ids, xcoord, ycoord, tilez, band=band))

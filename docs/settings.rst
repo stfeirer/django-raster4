@@ -72,6 +72,15 @@ positive integer; defaults to 1000.
 
     RASTER_TIMESERIES_MAX_POINT_LAYERS = 1000
 
+Bands per time-series point request
+-----------------------------------
+The most bands the time-series point endpoint reads with ``bands=all``
+(one database query per band); layers with more bands are refused with
+400. A positive integer; defaults to 16 (provisional).
+::
+
+    RASTER_TIMESERIES_MAX_POINT_BANDS = 16
+
 Forecast variable suffix
 ------------------------
 A ``datavar`` ending in this suffix is a forecast: the time-series tile and
@@ -86,37 +95,47 @@ its filename convention, with default None.)
 Access to the raster views
 --------------------------
 The views in ``raster.urls`` check permission classes before anything
-else, one setting per capability. A setting that is missing, None or an
-empty list refuses every request with 403 (``{"error": "Permission
-denied."}`` from the time-series views, Django's 403 page from the others),
-and a WARNING is logged once per process naming the setting. This is the
-default: nothing is served until the project decides who may see it.
+else, one setting per capability, in the same design as
+django-raster-timeseries' ``RASTER_TIMESERIES_*_PERMISSION_CLASSES`` (same
+capability names). A setting that is missing, None or an empty list
+refuses every request with ``403 {"detail": "Authentication credentials
+were not provided."}`` (JSON, on every view: django-nginx's body), and a
+WARNING is logged once per process naming the setting. This is the
+default: nothing is served until the project decides who may see it. The
+system check ``raster.W001`` lists the unset settings; a project that
+installs ``raster`` without mounting ``raster.urls`` can silence it with
+``SILENCED_SYSTEM_CHECKS = ['raster.W001']``.
 
-=========================================  ===============================================================
-Setting                                    Views
-=========================================  ===============================================================
-``RASTER_TILE_PERMISSION_CLASSES``         ``tiles/``, ``algebra/``, ``timeseries/tiles/``,
-                                           ``timeseries/rgb/``
-``RASTER_JSON_DATA_PERMISSION_CLASSES``    ``pixel/``, ``timeseries/pixel/``, ``timeseries/dates/``
-``RASTER_LEGEND_PERMISSION_CLASSES``       ``legend``, ``legend/<id>``
-``RASTER_EXPORT_PERMISSION_CLASSES``       ``export``
-=========================================  ===============================================================
+==========================================  =============================================================
+Setting                                     Views
+==========================================  =============================================================
+``RASTER_TILE_PERMISSION_CLASSES``          ``tiles/``, ``algebra/``, ``timeseries/tiles/``,
+                                            ``timeseries/rgb/`` as ``.png`` or ``.jpg``
+``RASTER_EXPORT_PERMISSION_CLASSES``        ``export``, and ``.tif`` (raw data) of ``tiles/``,
+                                            ``algebra/``, ``timeseries/tiles/`` and ``timeseries/rgb/``
+``RASTER_JSON_DATA_PERMISSION_CLASSES``     ``pixel/``, ``timeseries/pixel/``
+``RASTER_DISCOVERY_PERMISSION_CLASSES``     ``timeseries/dates/``
+``RASTER_LEGEND_PERMISSION_CLASSES``        ``legend``, ``legend/<id>``
+==========================================  =============================================================
 
 Each is a list of classes, as dotted paths (or classes). A class needs a
 ``has_permission(self, request, view)`` method returning True or False, as
-in Django REST Framework, so DRF's permission classes work too. Every
-listed class must allow the request. The package has ``AllowAny``,
+in Django REST Framework. ``request`` is Django's ``HttpRequest``, not
+DRF's ``Request``: a DRF permission class works here only if it reads what
+an ``HttpRequest`` has (``request.user``, ``request.META``,
+``request.method``), not ``request.auth`` or ``request.query_params``.
+Every listed class must allow the request. The package has ``AllowAny``,
 ``IsAuthenticated`` and ``IsAdminUser`` (staff) in ``raster.permissions``.
 Unlike DRF, an empty list refuses. A string instead of a list, or a path
-that cannot be imported, raises ``ImproperlyConfigured`` (a 500) on the
-first request. The capability names match django-raster-timeseries'
-``RASTER_TIMESERIES_*_PERMISSION_CLASSES``.
+that cannot be imported, raises ``ImproperlyConfigured`` (a 500) on every
+request until the setting is fixed.
 ::
 
     RASTER_TILE_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
-    RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.IsAuthenticated']
-    RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
     RASTER_EXPORT_PERMISSION_CLASSES = ['myproject.permissions.CanExport']
+    RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.IsAuthenticated']
+    RASTER_DISCOVERY_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+    RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
 
 Parse subclasses on save
 ------------------------

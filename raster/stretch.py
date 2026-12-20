@@ -54,8 +54,15 @@ class BandDistribution:
         Each bin adds the density ``weight * count / width`` over its width;
         sweeping the sorted bin edges, the density changes by a known step
         at each, and the CDF at an edge is the sum of density * gap so far.
+
+        A histogram narrower than ``NARROWEST`` (1e-9) of the pooled range
+        is first made one bin of that width around its centre. The parser
+        stores a near-constant band as bins as narrow as 2e-18; their
+        density next to a wide histogram's is so large that adding and
+        removing it in the sweep lost the wide one to rounding (review 1
+        F6). The change moves those pixels by at most 1e-9 of the range.
         """
-        positions, steps = [], []
+        valid = []
         for edges, counts, weight in histograms:
             edges = numpy.asarray(edges, dtype=numpy.float64)
             counts = numpy.asarray(counts, dtype=numpy.float64)
@@ -65,7 +72,25 @@ class BandDistribution:
             widths = numpy.diff(edges)
             if not (numpy.isfinite(edges).all() and (widths > 0).all() and (counts >= 0).all() and counts.sum() > 0):
                 continue
-            density = weight * counts / widths
+            valid.append((edges, counts, weight))
+        if not valid:
+            return None
+        low = min(edges[0] for edges, _, _ in valid)
+        high = max(edges[-1] for edges, _, _ in valid)
+        with numpy.errstate(over='ignore'):
+            span = high - low
+        narrowest = cls.NARROWEST * span if math.isfinite(span) else 0.0
+
+        positions, steps = [], []
+        for edges, counts, weight in valid:
+            if edges[-1] - edges[0] < narrowest:
+                centre = edges[0] / 2 + edges[-1] / 2
+                edges = numpy.array([centre - narrowest / 2, centre + narrowest / 2])
+                counts = numpy.array([counts.sum()])
+            with numpy.errstate(over='ignore'):
+                density = weight * counts / numpy.diff(edges)
+            if not numpy.isfinite(density).all():
+                continue
             positions.append(edges)
             steps.append(numpy.diff(numpy.concatenate(([0.0], density, [0.0]))))
         if not positions:
@@ -90,17 +115,21 @@ class BandDistribution:
 
     # Below this a CDF value counts as 0, above 1 - this as 1 (rounding).
     TOLERANCE = 1e-12
+    # Histograms narrower than this share of the pooled range are widened.
+    NARROWEST = 1e-9
 
     def quantile(self, q):
         """
         The smallest value x with F(x) >= q, for q in [0, 1]: for q = 0 the
         low edge of the first bin with pixels, for q = 1 the high edge of
-        the last one.
+        the last one. q within TOLERANCE of 0 or 1 counts as 0 or 1, so the
+        result never decreases as q grows (review 1 F6: clip=0,1e-10 could
+        give lo > hi).
         """
         xs, fs = self.xs, self.fs
-        if q <= 0:
+        if q <= self.TOLERANCE:
             return float(xs[int(numpy.argmax(fs > self.TOLERANCE)) - 1])
-        if q >= 1:
+        if q >= 1 - self.TOLERANCE:
             return float(xs[int(numpy.argmax(fs >= 1 - self.TOLERANCE))])
         i = int(numpy.searchsorted(fs, q, side='left'))
         # fs[i - 1] < q <= fs[i]
@@ -113,9 +142,14 @@ class BandDistribution:
 
 def linear_stretch(values, low, high):
     """``(values - low) / (high - low)`` clipped to [0, 1]; NaN stays NaN; see the module doc for low == high."""
-    with numpy.errstate(invalid='ignore'):
+    with numpy.errstate(invalid='ignore', over='ignore'):
         if high > low:
-            stretched = (values - low) / (high - low)
+            if math.isfinite(high - low):
+                stretched = (values - low) / (high - low)
+            else:
+                # high - low overflows float64 (review 1 F5): the same
+                # ratio with both sides halved.
+                stretched = (values / 2 - low / 2) / (high / 2 - low / 2)
         else:
             stretched = numpy.where(values < low, 0.0, numpy.where(values > high, 1.0, 0.5))
             stretched[numpy.isnan(values)] = numpy.nan

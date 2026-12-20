@@ -30,6 +30,7 @@ RASTER_TILE_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
 RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
 RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
 RASTER_EXPORT_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+RASTER_DISCOVERY_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
 
 DATABASES = {
     'default': {

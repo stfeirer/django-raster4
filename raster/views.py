@@ -7,6 +7,7 @@ import uuid
 import zipfile
 from datetime import datetime
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode
 
 import numpy
 from PIL import Image
@@ -15,17 +16,19 @@ from django.conf import settings
 from django.contrib.gis.gdal import GDALRaster
 from django.contrib.gis.gdal.raster.const import VSI_MEM_FILESYSTEM_BASE_PATH
 from django.contrib.gis.geos import Polygon
-from django.core.exceptions import MultipleObjectsReturned
-from django.db.models import Max
-from django.http import FileResponse, Http404, HttpResponse
+from django.db.models import Max, Q
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404
 from django.template.defaultfilters import slugify
 from django.utils.functional import cached_property
 from django.views.generic import View
 from raster.algebra.const import ALGEBRA_PIXEL_TYPE_GDAL, BAND_INDEX_SEPARATOR
 from raster.algebra.parser import RasterAlgebraParser
-from raster.const import EXPORT_MAX_PIXELS, IMG_ENHANCEMENTS, IMG_FORMATS, MAX_EXPORT_NAME_LENGTH, README_TEMPLATE
-from raster.exceptions import RasterAlgebraException, RasterException
+from raster.const import (
+    EXPORT_MAX_PIXELS, EXPORT_README_HIDDEN_PARAMS, IMG_ENHANCEMENTS, IMG_FORMATS, MAX_EXPORT_NAME_LENGTH,
+    README_TEMPLATE
+)
+from raster.exceptions import RasterAlgebraException, RasterException, RasterRequestError
 from raster.models import Legend, RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata
 from raster.permissions import RasterPermissionMixin
 from raster.shortcuts import get_session_colormap
@@ -53,9 +56,13 @@ def _id_or_none(value):
 
 def _layer_by_id_or_name(value):
     """
-    The RasterLayer with this id, or whose file name is ``value``
-    (``rasters/<value>...``). Http404 if there is none, RasterException
-    (400) if the name matches more than one layer.
+    The RasterLayer with this id, or whose stored file is exactly
+    ``rasters/<value>`` or ``rasters/<value>.zip``. Http404 if there is
+    none, RasterRequestError (400) if the name matches more than one layer.
+
+    The match is exact (user decision, review 1 D1): a prefix match
+    (``rasterfile__contains``, as before) let anyone allowed to see tiles
+    find stored file names one character at a time from 404/400/200.
     """
     if '\x00' in value:
         # PostgreSQL text cannot hold NUL; psycopg refused it with a 500.
@@ -63,10 +70,13 @@ def _layer_by_id_or_name(value):
     try:
         int(value)
     except ValueError:
-        try:
-            return get_object_or_404(RasterLayer, rasterfile__contains='rasters/' + value)
-        except MultipleObjectsReturned:
-            raise RasterException('More than one layer matches this name; use the layer id.') from None
+        name = 'rasters/' + value
+        layers = list(RasterLayer.objects.filter(Q(rasterfile=name) | Q(rasterfile=name + '.zip'))[:2])
+        if not layers:
+            raise Http404('No layer with this name.')
+        if len(layers) > 1:
+            raise RasterRequestError('More than one layer matches this name; use the layer id.')
+        return layers[0]
     layer_id = _id_or_none(value)
     if layer_id is None:
         raise Http404('No layer with this id.')
@@ -80,10 +90,24 @@ class RasterView(RasterPermissionMixin, View):
         return 'xcoord' in self.kwargs
 
     def get_capability(self):
-        """raster.permissions capability: values at a point are data, the rest tiles."""
+        """
+        raster.permissions capability: values at a point are data, raw
+        GeoTIFF tiles (.tif) export (user decision, review 1 F2), the rest
+        tiles.
+        """
         if self.capability is not None:
             return self.capability
-        return 'json_data' if self.is_pixel_request else 'tiles'
+        if self.is_pixel_request:
+            return 'json_data'
+        return 'export' if self.kwargs.get('frmt') == 'tif' else 'tiles'
+
+    def dispatch(self, request, *args, **kwargs):
+        # Permission first (RasterPermissionMixin), then the view; a bad
+        # parameter is a plain 400 (see RasterRequestError).
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        except RasterRequestError as exc:
+            return HttpResponseBadRequest(str(exc), content_type='text/plain; charset=utf-8')
 
     def get_colormap(self, layer=None):
         """
@@ -435,18 +459,18 @@ class AlgebraView(RasterView):
         # separated by comma (minimum, maximum).
         scale = self.request.GET.get('scale').split(',')
         if len(scale) not in (1, 2):
-            raise RasterException('scale must be one number (max) or two (min,max).')
+            raise RasterRequestError('scale must be one number (max) or two (min,max).')
         try:
             scale = [float(value) for value in scale]
         except ValueError:
-            raise RasterException('scale must be numbers.') from None
+            raise RasterRequestError('scale must be numbers.') from None
         if not all(math.isfinite(value) for value in scale):
-            raise RasterException('scale must be finite numbers.')
+            raise RasterRequestError('scale must be finite numbers.')
         if len(scale) == 1:
             scale = [0.0] + scale
         scale_min, scale_max = scale
         if not scale_min < scale_max:
-            raise RasterException('The scale minimum must be below its maximum.')
+            raise RasterRequestError('The scale minimum must be below its maximum.')
 
         return scale_min, scale_max
 
@@ -462,9 +486,13 @@ class AlgebraView(RasterView):
 
             try:
                 band_index = int(keysplit[1]) if len(keysplit) > 1 else 0
-                band = tile.bands[band_index]
-            except (ValueError, IndexError):
-                raise RasterAlgebraException('Layer parameter has an invalid band index.') from None
+            except ValueError:
+                raise RasterRequestError('Layer parameter has an invalid band index.') from None
+            # BandList raises GDALException (not IndexError) for a band the
+            # raster lacks, a 500 (review 1 F1).
+            if not 0 <= band_index < len(tile.bands):
+                raise RasterRequestError('Layer parameter has an invalid band index.')
+            band = tile.bands[band_index]
             if variable == 'r':
                 red = band.data()
                 red_nodata = band.nodata_value
@@ -568,6 +596,18 @@ class ExportView(AlgebraView):
 
     capability = 'export'
 
+    def readme_url(self):
+        """
+        The request url for README.txt, without credential parameters
+        (``EXPORT_README_HIDDEN_PARAMS``: api_key and the like), which the
+        zip would otherwise carry to whoever it is passed on to.
+        """
+        if not any(key.lower() in EXPORT_README_HIDDEN_PARAMS for key in self.request.GET):
+            return self.request.build_absolute_uri()
+        query = urlencode([(key, value) for key, values in self.request.GET.lists()
+                           if key.lower() not in EXPORT_README_HIDDEN_PARAMS for value in values])
+        return self.request.build_absolute_uri(self.request.path) + ('?' + query if query else '')
+
     def get_bbox(self):
         """
         The ``bbox`` parameter, ``xmin,ymin,xmax,ymax`` in longitude and
@@ -580,14 +620,14 @@ class ExportView(AlgebraView):
         message = 'bbox must be xmin,ymin,xmax,ymax in degrees (longitude -180..180, latitude -90..90).'
         values = self.request.GET.get('bbox').split(',')
         if len(values) != 4:
-            raise RasterAlgebraException(message)
+            raise RasterRequestError(message)
         try:
             xmin, ymin, xmax, ymax = (float(value) for value in values)
         except ValueError:
-            raise RasterAlgebraException(message) from None
+            raise RasterRequestError(message) from None
         if not (all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax))
                 and -180 <= xmin <= xmax <= 180 and -90 <= ymin <= ymax <= 90):
-            raise RasterAlgebraException(message)
+            raise RasterRequestError(message)
         ymin, ymax = (min(max(value, -WEB_MERCATOR_MAX_LATITUDE), WEB_MERCATOR_MAX_LATITUDE) for value in (ymin, ymax))
         bbox = Polygon.from_bbox((xmin, ymin, xmax, ymax))
         bbox.srid = 4326
@@ -696,7 +736,7 @@ class ExportView(AlgebraView):
         # Initiate metadata object
         readmedata = {
             'datetime': datetime.now().strftime('%Y-%m-%d at %H:%M'),
-            'url': self.request.build_absolute_uri(),
+            'url': self.readme_url(),
             'bbox': self.request.GET.get('bbox', 'Minimum bounding-box covering all layers.'),
             'formula': self.request.GET.get('formula'),
             'zoom': str(zoom),
@@ -720,7 +760,8 @@ class ExportView(AlgebraView):
         zoom, xmin, ymin, xmax, ymax = self.get_tile_range()
         # Check maximum size of target raster in pixels
         max_pixels = getattr(settings, 'RASTER_EXPORT_MAX_PIXELS', EXPORT_MAX_PIXELS)
-        if WEB_MERCATOR_TILESIZE * (xmax - xmin) * WEB_MERCATOR_TILESIZE * (ymax - ymin) > max_pixels:
+        # The tile range is inclusive: a strip one tile wide was counted as 0 pixels.
+        if WEB_MERCATOR_TILESIZE * (xmax - xmin + 1) * WEB_MERCATOR_TILESIZE * (ymax - ymin + 1) > max_pixels:
             raise RasterAlgebraException('Export raster too large.')
         # Construct an empty raster with the output dimensions
         result_raster = self.construct_raster(zoom, xmin, xmax, ymin, ymax)

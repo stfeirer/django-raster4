@@ -32,3 +32,6 @@ Files auto-generated on {datetime} from the following url:
 
 {url}
 """
+# Query parameters left out of the url written to an export's README.txt:
+# credentials a permission class may read (compared without case).
+EXPORT_README_HIDDEN_PARAMS = frozenset({'api_key', 'apikey', 'key', 'token', 'access_token'})

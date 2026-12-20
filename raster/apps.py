@@ -32,3 +32,6 @@ class RasterConfig(AppConfig):
 
     # Must match raster/migrations/0040_alter_legend_id_alter_legendentry_id_and_more.py.
     default_auto_field = 'django.db.models.BigAutoField'
+
+    def ready(self):
+        from raster import checks  # noqa: F401  (registers the system checks)

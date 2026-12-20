@@ -6,6 +6,7 @@ import io
 import os
 import shutil
 import tempfile
+import zipfile
 from urllib.parse import urlencode
 
 import numpy
@@ -13,7 +14,7 @@ from PIL import Image
 
 from django.contrib.gis.gdal import GDALRaster
 from django.core.files.base import ContentFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from raster.exceptions import RasterException
 from raster.models import RasterLayer, RasterLayerMetadata, RasterLayerParseStatus
@@ -77,11 +78,28 @@ class LookupByNameTests(RasterTestCase):
         self.assertEqual(by_name.status_code, 200)
         self.assertEqual(by_name.content, self.client.get(self.tms(self.rasterlayer.id) + '?' + continuous).content)
 
-    def test_unknown_or_ambiguous_layer_name(self):
-        self.assertEqual(self.client.get(self.tms('no_such_file.tif')).status_code, 404)
-        # 'raster' is part of both layers' file names.
-        self.assertEqual(self.client.get(self.tms('raster')).status_code, 400)
-        self.assertEqual(self.client.get(reverse('legend') + '?layer=raster').status_code, 400)
+    def test_names_match_exactly(self):
+        # User decision (review 1 D1): the name is the stored file name
+        # rasters/<name>, or rasters/<name>.zip; a prefix matched before, so
+        # names could be found one character at a time.
+        self.assertEqual(self.rasterlayer.rasterfile.name, 'rasters/raster.tif.zip')
+        got = {name: self.client.get(self.tms(name)).status_code
+               for name in ('raster.tif.zip', 'raster.tif', 'raster.', 'raster', 'rast', 'r', 'nothing',
+                            'RASTER.TIF', 'aster.tif')}
+        self.assertEqual(got, {'raster.tif.zip': 200, 'raster.tif': 200, 'raster.': 404, 'raster': 404,
+                               'rast': 404, 'r': 404, 'nothing': 404, 'RASTER.TIF': 404, 'aster.tif': 404})
+        self.assertEqual(self.client.get(reverse('legend') + '?layer=raster').status_code, 404)
+        # The other layer's file name, which storage made unique.
+        other = self.empty_rasterlayer.rasterfile.name[len('rasters/'):]
+        self.assertTrue(other.startswith('raster_') and other.endswith('.tif.zip'), other)
+        self.assertEqual(self.client.get(self.tms(other[:-len('.zip')])).status_code, 200)
+
+    def test_ambiguous_name_is_400(self):
+        # 'raster.tif' is both rasters/raster.tif and rasters/raster.tif.zip.
+        RasterLayer.objects.filter(pk=self.empty_rasterlayer.pk).update(rasterfile='rasters/raster.tif')
+        self.assertEqual(self.client.get(self.tms('raster.tif')).status_code, 400)
+        self.assertEqual(self.client.get(reverse('legend') + '?layer=raster.tif').status_code, 400)
+        self.assertEqual(self.client.get(self.tms('raster.tif.zip')).status_code, 200)
 
     def test_nul_characters_are_not_sent_to_the_database(self):
         # psycopg refuses NUL in a query parameter (ValueError, a 500).
@@ -113,8 +131,84 @@ class ExportBboxTests(RasterTestCase):
                 self.assertEqual(response.status_code, 400)
 
     def test_bbox_beyond_web_mercator_latitudes_is_clamped(self):
+        # Latitude 90 is clamped to 85.05: the range starts at the top row.
         response = self.export('-82.9,27.7,-82.6,90')
         self.assertEqual(response.status_code, 200)
+        readme = readme_of(response)
+        self.assertIn('Tile index range x: 2 - 2', readme)
+        self.assertIn('Tile index range y: 0 - 3', readme)
+
+
+def readme_of(response):
+    return zipfile.ZipFile(io.BytesIO(b''.join(response.streaming_content))).read('README.txt').decode()
+
+
+class ExportTests(RasterTestCase):
+
+    def export(self, **params):
+        return self.client.get(reverse('export') + '?' + urlencode(dict(
+            {'layers': 'a={}'.format(self.rasterlayer.id), 'formula': 'a'}, **params)))
+
+    def test_credentials_are_not_written_to_the_readme(self):
+        # Review 1 P3: README.txt repeated the request url, api_key included.
+        response = self.export(api_key='SECRET123', Token='T0K', description='kept')
+        self.assertEqual(response.status_code, 200)
+        readme = readme_of(response)
+        self.assertNotIn('SECRET123', readme)
+        self.assertNotIn('T0K', readme)
+        self.assertIn('formula=a', readme)
+        self.assertIn('description=kept', readme)
+        # Without credentials the url is written as it was.
+        self.assertIn('?layers=a%3D{}&formula=a\n'.format(self.rasterlayer.id), readme_of(self.export()))
+
+    @override_settings(RASTER_EXPORT_MAX_PIXELS=3 * 256 * 256)
+    def test_size_limit_counts_every_tile(self):
+        # Review 1 P4: the inclusive tile range was counted one short each
+        # way, so a strip one tile wide was 0 pixels. Zoom 3, x 4..4, y 2..5:
+        # 4 tiles = 262144 pixels, over the limit of 3 tiles.
+        self.assertEqual(self.export(zoom=3, bbox='1,-60,2,60').status_code, 400)
+        # 3 tiles (x 4..4, y 2..4) fit.
+        self.assertEqual(self.export(zoom=3, bbox='1,-30,2,60').status_code, 200)
+
+
+class AlgebraBandIndexTests(RasterTestCase):
+
+    def test_band_index_the_layer_lacks_is_400(self):
+        # Review 1 P1: BandList raises GDALException (not IndexError) for a
+        # band the raster lacks, a 500.
+        for key in ('r:5', 'r:-1', 'r:1', 'r:x'):
+            with self.subTest(key=key):
+                url = self.algebra_tile_url + '?' + urlencode(
+                    {'layers': '{1}={0},g={0},b={0}'.format(self.rasterlayer.id, key)})
+                self.assertEqual(self.client.get(url).status_code, 400)
+        url = self.algebra_tile_url + '?' + urlencode({'layers': 'r:0={0},g={0},b={0}'.format(self.rasterlayer.id)})
+        self.assertEqual(self.client.get(url).status_code, 200)
+
+
+class PlainBadRequestTests(RasterTestCase):
+    """
+    Review 1 F10: the 400s added in this fork for bad input are plain
+    responses. SuspiciousOperation subclasses are logged at ERROR on
+    django.security.* with the request (and mailed to ADMINS, query string
+    and any api_key included).
+    """
+
+    def test_no_security_log(self):
+        layers = 'r={0},g={0},b={0}'.format(self.rasterlayer.id)
+        urls = [
+            self.algebra_tile_url + '?' + urlencode({'layers': layers, 'scale': 'x'}),
+            self.algebra_tile_url + '?' + urlencode({'layers': layers.replace('r=', 'r:7=')}),
+            reverse('export') + '?' + urlencode({'layers': 'a={}'.format(self.rasterlayer.id), 'formula': 'a',
+                                                 'bbox': 'abc'}),
+        ]
+        RasterLayer.objects.filter(pk=self.empty_rasterlayer.pk).update(rasterfile='rasters/raster.tif')
+        urls.append(reverse('tms', kwargs={'z': 1, 'x': 0, 'y': 0, 'layer': 'raster.tif', 'frmt': 'png'}))
+        for url in urls:
+            with self.subTest(url=url), self.assertNoLogs('django.security', level='ERROR'):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
+                self.assertTrue(response.content)
 
 
 def vrt(bands, source):
