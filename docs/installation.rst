@@ -1,16 +1,36 @@
 ============
 Installation
 ============
-Django-raster requires ``Django >= 1.9`` configured with a `PostGIS`__ backend
-and the `GDAL`__ library. The use of `Celery`_ is highly recommended (see
-below).
+This fork of django-raster (package name ``django-raster4``, version
+``0.1.0.dev0``) requires Python 3.11 or newer and ``Django >= 5.2.20, < 6.2``
+(5.2 LTS, 6.0 and 6.1 are tested), configured with a `PostGIS`__ backend
+(including the ``postgis_raster`` extension) and the `GDAL`__ library. The
+other requirements are numpy 1.24, Pillow 13.0, pyparsing 3.0.9 and
+django-colorful 1.3 or newer; pip installs them. The use of `Celery`_ is
+highly recommended (see below).
 
-__ https://docs.djangoproject.com/en/1.9/ref/contrib/gis/install/postgis/
-__ https://docs.djangoproject.com/en/1.9/ref/contrib/gis/install/geolibs/#gdal
+__ https://docs.djangoproject.com/en/stable/ref/contrib/gis/install/postgis/
+__ https://docs.djangoproject.com/en/stable/ref/contrib/gis/install/geolibs/#gdal
 
-The package is available on PyPI, you can install it with::
+The ``timeseries`` branch is not on PyPI. Install it from git; this works
+only once the branch has been pushed to
+https://github.com/stfeirer/django-raster4::
 
-    pip install django-raster
+    pip install "django-raster4 @ git+https://github.com/stfeirer/django-raster4@timeseries"
+
+Optional extras (quote the whole requirement, as above):
+
+* ``celery`` installs ``celery>=5.3``, needed for ``RASTER_USE_CELERY = True``.
+* ``s3`` installs ``boto3>=1.34.63``, needed for ``s3://`` source urls on
+  ``RasterLayer.source_url``.
+
+With both::
+
+    pip install "django-raster4[celery,s3] @ git+https://github.com/stfeirer/django-raster4@timeseries"
+
+Using celery or an ``s3://`` source without its extra raises
+``ImproperlyConfigured`` that names the extra. Without celery, parsing runs
+synchronously.
 
 To integrate the package into Django, add ``raster`` to your
 ``INSTALLED_APPS`` setting like this::
@@ -24,9 +44,11 @@ Django-raster has its own url structure (to serve raster data through a
 ``TMS`` endpoint for instance). To activate those urls, add the raster
 urls to your main urlconf::
 
+    from django.urls import include, path
+
     urlpatterns = [
         ...
-        url(r'^raster/', include('raster.urls')),
+        path('raster/', include('raster.urls')),
     ]
 
 Finally, migrate your database to create the tables required by django-raster::
@@ -41,8 +63,9 @@ Parsing raster files is a process that will time out most of the time if done
 through regular http requests. If `Celery`_ is installed, several long running
 tasks will be executed asynchronously in django-raster.
 
-If you have `Celery`_ configured for your project, add the following
-to your project's settings to tell django-raster to use it::
+Install the ``celery`` extra (see above). If you have `Celery`_ configured
+for your project, add the following to your project's settings to tell
+django-raster to use it::
 
     RASTER_USE_CELERY = True
 
