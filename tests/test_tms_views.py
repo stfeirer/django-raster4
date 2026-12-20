@@ -1,10 +1,70 @@
+import io
 import os
 import sys
 from unittest import skipIf, skipUnless
+from urllib.parse import urlencode
+
+import numpy
+from PIL import Image
 
 from django.urls import reverse
 from raster.shortcuts import set_session_colormap
 from tests.raster_testcase import RasterTestCase
+
+
+class RasterTmsParameterTests(RasterTestCase):
+    """
+    Image formats and invalid rendering parameters. Unlike RasterTmsTests
+    these do not compare PNG bytes, so they run on every Python version.
+    """
+
+    def test_jpg_tile(self):
+        # Pillow refuses to write RGBA as JPEG: every .jpg tile was a 500.
+        response = self.client.get(self.tile_url.replace('.png', '.jpg'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-type'], 'image/jpeg')
+        img = Image.open(io.BytesIO(response.content))
+        self.assertEqual((img.format, img.mode, img.size), ('JPEG', 'RGB', (256, 256)))
+        # Transparent (unclassified or nodata) pixels of the PNG are black in
+        # the JPEG, up to JPEG artefacts.
+        png = numpy.asarray(Image.open(io.BytesIO(self.client.get(self.tile_url).content)).convert('RGBA'))
+        transparent = png[:, :, 3] == 0
+        self.assertTrue(transparent.any())
+        self.assertLessEqual(numpy.median(numpy.asarray(img)[transparent]), 5)
+
+    def test_jpg_algebra_tile(self):
+        url = self.algebra_tile_url.replace('.png', '.jpg') + '?layers=x={}&formula=x'.format(self.rasterlayer.id)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Image.open(io.BytesIO(response.content)).format, 'JPEG')
+
+    def test_invalid_colormap_is_400(self):
+        for colormap in ('nope', '{"4": ', '"text"', '[1, 2]', '{"4": 5}',
+                         '{"continuous": true, "range": [0, "x"]}', '{"continuous": true, "range": [0]}',
+                         '{"continuous": true, "range": [0, NaN]}', '{"continuous": true, "range": [0, 1e999]}'):
+            with self.subTest(colormap=colormap):
+                response = self.client.get(self.tile_url + '?' + urlencode({'colormap': colormap}))
+                self.assertEqual(response.status_code, 400)
+
+    def test_invalid_enhancement_is_400(self):
+        for value in ('x', 'inf', 'nan', ''):
+            with self.subTest(value=value):
+                response = self.client.get(self.tile_url + '?' + urlencode({'enhance_contrast': value}))
+                self.assertEqual(response.status_code, 400)
+
+    def test_unknown_legend_is_404(self):
+        for legend in ('No such legend', '99999'):
+            with self.subTest(legend=legend):
+                response = self.client.get(self.tile_url + '?' + urlencode({'legend': legend}))
+                self.assertEqual(response.status_code, 404)
+
+    def test_valid_parameters_still_render(self):
+        for params in ({'colormap': '{"4": "654321"}'}, {'legend': 'other'}, {'enhance_contrast': '1.2'},
+                       {'colormap': '{"continuous": true, "from": "000000", "to": "FFFFFF", "range": [0, 9]}'}):
+            with self.subTest(**params):
+                response = self.client.get(self.tile_url + '?' + urlencode(params))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response['Content-type'], 'image/png')
 
 
 @skipUnless(sys.version_info[:2] == (3, 5), 'The binary version of the output files depends on the python version')

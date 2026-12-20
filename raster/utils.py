@@ -75,11 +75,12 @@ def band_data_to_image(band_data, colormap):
         green = rescale_to_channel_range(norm.copy(), color_from[1], color_to[1], color_over[1])
         blue = rescale_to_channel_range(norm.copy(), color_from[2], color_to[2], color_over[2])
 
-        # Compute alpha channel from mask if available.
+        # Compute alpha channel from mask if available. Values at the ends of
+        # the range are drawn, with or without masked pixels.
         if numpy.ma.is_masked(dat):
             alpha = 255 * numpy.logical_not(dat.mask) * (norm >= 0) * (norm <= 1)
         else:
-            alpha = 255 * (norm > 0) * (norm < 1)
+            alpha = 255 * (norm >= 0) * (norm <= 1)
 
         rgba = numpy.array([red, green, blue, alpha], dtype='uint8').T
     else:

@@ -113,9 +113,10 @@ the following:
 The keys ``continuous``, ``from`` and ``to`` are required. The ``over``
 key is an optional intermediate color for the interpolation. The ``range``
 key specifies the pixel values over which to interpolate. This parameter
-is estimated from metadata if not provided in the legend. All other keys
-are ignored in the continuous color mode, which is triggered if the
-``continuous`` key is found in the legend.
+is estimated from metadata if not provided in the legend. Pixels outside the
+range are transparent; values at either end of the range are drawn. All
+other keys are ignored in the continuous color mode, which is triggered if
+the ``continuous`` key is found in the legend.
 
 Overriding the colormap and the legend
 ---------------------------------------
@@ -174,6 +175,11 @@ you can do so by using this url:
     /raster/tiles/{z}/{x}/{y}.png?colormap=%22%7B1%3A%20'%23FF0000'%2C%202%3A%20'%2300FF00'%2C%203%3A%20'%230000FF'%7D%22
 
 The colormap value is the URIEncoded version of the json stringified colormap object.
+
+A ``colormap`` that is not a JSON object, or whose colours or ``range`` cannot
+be read, and an ``enhance_*`` factor that is not a finite number, are answered
+with 400 (Bad Request). A ``legend`` id or title that matches no legend is
+answered with 404.
 
 Image formats
 -------------

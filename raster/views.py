@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import os
 import re
 import uuid
@@ -23,7 +24,7 @@ from django.views.generic import View
 from raster.algebra.const import ALGEBRA_PIXEL_TYPE_GDAL, BAND_INDEX_SEPARATOR
 from raster.algebra.parser import RasterAlgebraParser
 from raster.const import EXPORT_MAX_PIXELS, IMG_ENHANCEMENTS, IMG_FORMATS, MAX_EXPORT_NAME_LENGTH, README_TEMPLATE
-from raster.exceptions import RasterAlgebraException
+from raster.exceptions import RasterAlgebraException, RasterException
 from raster.models import Legend, RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata
 from raster.shortcuts import get_session_colormap
 from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESIZE
@@ -43,14 +44,15 @@ class RasterView(View):
         Returns colormap from request and layer, looking for a colormap in the
         request or session, a custom legend name to construct the legend or the
         default colormap from the layer legend.
+
+        A ``colormap`` parameter that is not a JSON object, or whose colours or
+        ``range`` cannot be read, raises RasterException (400); a legend title
+        that matches no legend raises Http404, as an unknown legend id does.
         """
         colormap = None
 
         if 'colormap' in self.request.GET:
-            colormap = colormap_to_rgba(json.loads(self.request.GET['colormap']))
-            # Ensure colormap range is in float format.
-            if 'range' in colormap:
-                colormap['range'] = (float(colormap['range'][0]), float(colormap['range'][1]))
+            colormap = self.get_colormap_from_query()
         elif 'legend' in self.request.GET:
             store = self.request.GET.get('store', 'database')
             if store == 'session':
@@ -70,6 +72,8 @@ class RasterView(View):
                     legend = get_object_or_404(Legend, id=legend_input)
                 else:
                     legend = Legend.objects.filter(title__iexact=legend_input).first()
+                    if legend is None:
+                        raise Http404('No legend with this title.')
                 colormap = legend.colormap
 
         elif 'layer' in self.kwargs:
@@ -101,6 +105,29 @@ class RasterView(View):
 
         return colormap
 
+    def get_colormap_from_query(self):
+        """
+        The colormap of the ``colormap`` query parameter, a JSON object,
+        with its colours converted to RGBA and its ``range`` (if any) to two
+        finite floats. Raises RasterException (400) when it cannot be read.
+        """
+        try:
+            colormap = json.loads(self.request.GET['colormap'])
+        except ValueError:
+            raise RasterException('The colormap parameter is not valid JSON.')
+        if not isinstance(colormap, dict):
+            raise RasterException('The colormap parameter must be a JSON object.')
+        try:
+            colormap = colormap_to_rgba(colormap)
+            # Ensure colormap range is in float format.
+            if 'range' in colormap:
+                colormap['range'] = (float(colormap['range'][0]), float(colormap['range'][1]))
+        except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError):
+            raise RasterException('The colormap parameter has an invalid colour or range.')
+        if 'range' in colormap and not all(math.isfinite(value) for value in colormap['range']):
+            raise RasterException('The colormap range must be two finite numbers.')
+        return colormap
+
     def get_format(self):
         """
         Returns image format requested.
@@ -110,7 +137,13 @@ class RasterView(View):
     def enhance(self, img):
         for key, enhancer in IMG_ENHANCEMENTS.items():
             if key in self.request.GET:
-                img = enhancer(img).enhance(float(self.request.GET.get(key)))
+                try:
+                    factor = float(self.request.GET.get(key))
+                except ValueError:
+                    raise RasterException('{} must be a number.'.format(key))
+                if not math.isfinite(factor):
+                    raise RasterException('{} must be a finite number.'.format(key))
+                img = enhancer(img).enhance(factor)
         return img
 
     def write_img_to_response(self, img, stats):
@@ -121,6 +154,11 @@ class RasterView(View):
         frmt, content_type = self.get_format()
         # Enhance image if requested.
         img = self.enhance(img)
+        # JPEG has no alpha channel (Pillow refuses to write RGBA as JPEG):
+        # draw the image over black, so transparent (nodata) pixels are black.
+        if frmt == 'JPEG' and img.mode != 'RGB':
+            background = Image.new('RGBA', img.size, (0, 0, 0, 255))
+            img = Image.alpha_composite(background, img.convert('RGBA')).convert('RGB')
         # Save image to io buffer.
         with io.BytesIO() as output:
             img.save(output, format=frmt)

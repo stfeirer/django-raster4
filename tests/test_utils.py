@@ -4,10 +4,30 @@ from django.contrib.gis.gdal import GDALRaster, OGRGeometry
 from django.test import TestCase
 from raster.exceptions import RasterException
 from raster.tiles.utils import tile_bounds, tile_index_range
-from raster.utils import colormap_to_rgba, hex_to_rgba, pixel_value_from_point, rescale_to_channel_range
+from raster.utils import (
+    band_data_to_image, colormap_to_rgba, hex_to_rgba, pixel_value_from_point, rescale_to_channel_range
+)
 
 
 class TestUtils(TestCase):
+
+    def test_continuous_alpha_includes_the_range_ends(self):
+        # Review F3 / probe R3: values at the range's min and max were
+        # transparent when the data had no masked pixel (strict test), but
+        # drawn when one pixel was masked.
+        colormap = {'continuous': True, 'from': (0, 0, 0), 'to': (255, 255, 255), 'range': (0.0, 5.0)}
+        values = numpy.array([[0.0, 2.5], [5.0, 1.0]], dtype=numpy.float32)
+        cases = (
+            (values, [[255, 255], [255, 255]]),
+            (numpy.ma.masked_array(values, mask=numpy.zeros(values.shape, bool)), [[255, 255], [255, 255]]),
+            (numpy.ma.masked_array(values, mask=[[False, False], [False, True]]), [[255, 255], [255, 0]]),
+            # Outside the range stays transparent.
+            (numpy.array([[-0.1, 5.1], [2.0, 2.0]], dtype=numpy.float32), [[0, 0], [255, 255]]),
+        )
+        for data, alpha in cases:
+            with self.subTest(data=data):
+                img, _ = band_data_to_image(data, dict(colormap))
+                self.assertEqual(numpy.asarray(img)[..., 3].tolist(), alpha)
 
     def test_color_converter(self):
         # Check for conversion errors

@@ -80,6 +80,25 @@ Time-series core (see ``docs/timeseries.rst``):
   statistics the file stores, as before (the layer parses with no tiles).
   Re-parse layers to replace stored placeholders.
 
+Existing views (TMS, algebra, pixel, export):
+
+* BEHAVIOUR: with a continuous colormap, pixels exactly at the range's
+  minimum or maximum are now drawn in every tile. Before, they were
+  transparent in tiles without any nodata pixel (and drawn in tiles with
+  one), so PNG output of fully covered tiles changes at those values. A
+  range whose minimum equals its maximum is the extreme case: fully covered
+  tiles go from entirely transparent to entirely drawn (values equal to it
+  in the ``to`` colour, all others in ``from``), as tiles with nodata
+  already were.
+* BEHAVIOUR: a ``colormap`` parameter that is not a JSON object, or whose
+  colours or ``range`` cannot be read (or whose range is not finite), and
+  an ``enhance_*`` factor that is not a finite number, are answered with
+  400; before, most of these were a 500. A ``legend`` title that matches no
+  legend is a 404, as an unknown legend id already was (before: a 500).
+* Fixed: ``.jpg`` tiles failed with a 500 (Pillow refuses to write RGBA as
+  JPEG); they are now drawn over black, so nodata is black as the docs
+  describe.
+
 Packaging and compatibility:
 
 * MIGRATION: new ``raster.0040_alter_legend_id_alter_legendentry_id_and_more``
