@@ -255,10 +255,13 @@ class Aggregator(object):
                 # Handle continuous case - compute histogram on masked data
                 counts, bins = numpy.histogram(result_data, range=self.hist_range)
 
-                # Create dictionary with bins as keys and histogram counts as values
+                # Create dictionary with bins as keys and histogram counts as values.
+                # Python floats: the keys are stringified below, and with
+                # numpy >= 2 a tuple of numpy floats prints as
+                # '(np.float64(0.0), np.float64(10.0))' instead of '(0.0, 10.0)'.
                 values = {}
                 for i in range(len(bins) - 1):
-                    values[(bins[i], bins[i + 1])] = counts[i]
+                    values[(float(bins[i]), float(bins[i + 1]))] = counts[i]
 
             else:
                 # If input is not a legend, interpret input as legend json data
