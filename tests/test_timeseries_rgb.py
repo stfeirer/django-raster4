@@ -616,6 +616,17 @@ class EmptyAndErrorTests(RgbTestCase):
                                                            stretch='stddev', stats='date')), 'not finite')
         self.assertIn("band 1 of 'rgbs'", logs.output[0])
 
+    def test_tile_renderer_warning_size(self):
+        # Review 3 R4-b, in the time-series tile view: no 225 KB traceback for
+        # a RecursionError in a requested colormap.
+        deep = '{"' + '(' * 2000 + 'x' + ')' * 2000 + '": "#FFFFFF"}'
+        url = reverse('timeseries-tiles', kwargs={'datavar': 'rgbs', 'z': Z, 'x': X, 'y': Y, 'frmt': 'png'})
+        with self.assertLogs('raster.timeseries_views', level='WARNING') as logs:
+            response = self.client.get(url + '?' + urlencode({'date': DATES[0].isoformat(), 'colormap': deep}))
+        self.assertBadRequest(response, 'The colormap cannot be applied to this tile.')
+        self.assertLess(len(logs.output[0]), 2000)
+        self.assertIn('RecursionError', logs.output[0])
+
     def test_explicit_limits_spanning_float64(self):
         # Review 1 P5v: max - min overflowed to inf and every pixel drew black.
         rgba, _ = self.get_rgba(bands='1,2,3', stats='explicit', min='-1.5e308', max='1.5e308')

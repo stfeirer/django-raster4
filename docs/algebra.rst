@@ -170,6 +170,15 @@ projection (EPSG 3857).
 
     /raster/pixel/-9218229/3229269/?layers=a=1,b=3,c=6&formula=log(a+b)*c
 
+The response is ``{"x": -9218229.0, "y": 3229269.0, "value": 2.5}`` (strict
+JSON). ``value`` is null where the expression has no value at the point: no
+tile there, no such layer, a nodata pixel of an input, a result the algebra
+masks (the logarithm of a negative number, a division by zero), or a result
+that is NaN or infinite. (A masked result used to be answered with the
+inputs' nodata value, e.g. 255.0 for an 8-bit layer, and NaN or infinity as
+``NaN``/``Infinity``, which is not JSON.) A coordinate outside the Web
+Mercator world is a 400.
+
 Formula parser
 --------------
 At the heart of the raster calculator is the :class:`FormulaParser`, which

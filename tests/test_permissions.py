@@ -8,12 +8,17 @@ provided."}``, ``discovery`` covers the dates endpoint, and an unset
 capability is reported by a system check.
 """
 import json
+import threading
+import types
 
 from django.contrib.auth import get_user_model
 from django.core.checks import ERROR, run_checks
 from django.core.exceptions import ImproperlyConfigured
-from django.test import SimpleTestCase, TestCase, override_settings
-from django.urls import reverse
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.urls import include, path, reverse
+from raster.checks import _serves_raster_views
+from raster.permissions import AllowAny, has_permission
+from raster.views import AlgebraView
 
 ALLOW = 'raster.permissions.AllowAny'
 AUTHENTICATED = 'raster.permissions.IsAuthenticated'
@@ -190,7 +195,9 @@ class SystemCheckTests(SimpleTestCase):
         # Review 2 N3: a string instead of a list, or a class that cannot be
         # imported, raised ImproperlyConfigured only on requests; W001 did
         # not see it. Now raster.E001 (an Error) names the setting.
-        for value in ('raster.permissions.AllowAny', ['no.such.Class'], ['raster.permissions.NoSuchClass']):
+        for value in ('raster.permissions.AllowAny', ['no.such.Class'], ['raster.permissions.NoSuchClass'],
+                      # Review 3 R4-d: not classes (TypeError on every request, unseen by the check).
+                      [True], ['raster.permissions.FORBIDDEN_DETAIL'], [AllowAny()]):
             with self.subTest(value=value), self.settings(**dict(ALL_ALLOWED, RASTER_TILE_PERMISSION_CLASSES=value)):
                 errors = [message for message in run_checks() if message.id == 'raster.E001']
                 self.assertEqual(self.raster_ids(), ['raster.E001'])
@@ -204,7 +211,9 @@ class SystemCheckTests(SimpleTestCase):
         unset_and_bad = dict(UNSET, RASTER_TILE_PERMISSION_CLASSES='raster.permissions.AllowAny')
         cases = [
             ('raster.urls as ROOT_URLCONF', 'raster.urls', ['raster.E001', 'raster.W001']),
-            ('not mounted', urlconfs.not_mounted, []),
+            # Review 3 R4-c: E001 (a broken setting) is reported whether or not the
+            # urls are mounted; only W001 (unset settings) depends on it.
+            ('not mounted', urlconfs.not_mounted, ['raster.E001']),
             ('under a namespace', urlconfs.namespaced, ['raster.E001', 'raster.W001']),
             ('nested includes', urlconfs.nested, ['raster.E001', 'raster.W001']),
             ('one raster view on its own', urlconfs.view_only, ['raster.E001', 'raster.W001']),
@@ -212,6 +221,47 @@ class SystemCheckTests(SimpleTestCase):
         for name, urlconf, expected in cases:
             with self.subTest(name), self.settings(ROOT_URLCONF=urlconf, **unset_and_bad):
                 self.assertEqual(self.raster_ids(), expected)
+        # Unset settings alone: W001, and only where the urls are mounted.
+        for urlconf, expected in (('raster.urls', ['raster.W001']), (urlconfs.not_mounted, [])):
+            with self.subTest(urlconf=str(urlconf)), self.settings(ROOT_URLCONF=urlconf, **UNSET):
+                self.assertEqual(self.raster_ids(), expected)
+
+    def test_a_callable_that_is_not_a_class_is_accepted(self):
+        # R4-d checks callable(), not isinstance(type): DRF's composed
+        # permissions (IsAuthenticated | IsAdminUser) are callable instances.
+        with self.settings(**dict(ALL_ALLOWED, RASTER_TILE_PERMISSION_CLASSES=[allow_factory])):
+            self.assertEqual(self.raster_ids(), [])
+            self.assertTrue(has_permission('tiles', RequestFactory().get('/'), None))
+
+    def test_url_walk_ends_on_a_self_including_urlconf(self):
+        # Review 3 R4-e: the walk had no visited set and looped forever.
+        looping = types.ModuleType('tests_self_including')
+        looping.urlpatterns = [path('loop/', include(looping))]
+        result = []
+        thread = threading.Thread(target=lambda: result.append(_serves_raster_views(looping.urlpatterns)),
+                                  daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), 'the walk is still running after 5 s')
+        self.assertEqual(result, [False])
+
+    def test_a_project_view_calling_a_raster_view_is_not_seen_but_e001_still_is(self):
+        # Review 3 R4-c (diagnostic): a project function that calls
+        # AlgebraView.as_view() itself is not found by the url walk, so W001
+        # is quiet there; a broken setting is still an E001.
+
+        def wrapped(request, **kwargs):
+            return AlgebraView.as_view()(request, **kwargs)
+
+        urlconf = types.ModuleType('tests_wrapped')
+        urlconf.urlpatterns = [path('t/<layer>/<int:z>/<int:x>/<int:y>.<frmt>', wrapped)]
+        with self.settings(ROOT_URLCONF=urlconf, **dict(UNSET, RASTER_TILE_PERMISSION_CLASSES='x')):
+            self.assertEqual(self.raster_ids(), ['raster.E001'])
+
+
+def allow_factory():
+    """A callable that is not a class, returning a permission object."""
+    return AllowAny()
 
 
 class ViewRecorder:

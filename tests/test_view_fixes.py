@@ -3,6 +3,7 @@ Fixes to the original raster views: the RGB scale, layer and legend lookups
 by name, the export bbox, and the parser's check for mixed band data types.
 """
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -280,6 +281,22 @@ class PlainBadRequestTests(RasterTestCase):
                 self.assertEqual(response.content.decode(), 'The colormap cannot be applied to this tile.')
                 self.assertIn('A requested colormap could not be applied', logs.output[0])
 
+    def test_renderer_warning_size(self):
+        # Review 3 R4-b: the WARNING carried the full traceback, ~1000 frames
+        # (225 KB) for a RecursionError from a 4 KB query string. It names the
+        # exception and its first 200 characters; other errors keep their
+        # (short) traceback.
+        deep = '{"' + '(' * 2000 + 'x' + ')' * 2000 + '": "#FFFFFF"}'
+        with self.assertLogs('raster.views', level='WARNING') as logs:
+            self.client.get(self.tile_url + '?' + urlencode({'colormap': deep}))
+        self.assertLess(len(logs.output[0]), 2000)
+        self.assertIn('RecursionError', logs.output[0])
+        self.assertNotIn('Traceback', logs.output[0])
+        with self.assertLogs('raster.views', level='WARNING') as logs:
+            self.client.get(self.tile_url + '?' + urlencode({'colormap': '{"*": "#FFFFFF"}'}))
+        self.assertIn('Traceback', logs.output[0])
+        self.assertIn('ParseException', logs.output[0])
+
 
 class PixelAndExportInputTests(RasterTestCase):
     """
@@ -322,6 +339,64 @@ class PixelAndExportInputTests(RasterTestCase):
                 response = self.client.get(reverse('export') + '?' + urlencode(dict(
                     {'layers': 'a={},b=987654'.format(self.rasterlayer.id), 'formula': 'a'}, **params)))
                 self.assertEqual(response.status_code, 404)
+
+
+def strict_json(response):
+    """The body as JSON, refusing NaN and Infinity (which json.loads accepts by default)."""
+    def refuse(name):
+        raise AssertionError('not strict JSON: {}'.format(name))
+    return json.loads(response.content, parse_constant=refuse)
+
+
+class PixelValueTests(RasterTestCase):
+    """
+    Review 3 R4-a: pixel/ inside a tile where the algebra result has no
+    value. The fixture band's nodata is 255; masked inputs make the formula
+    result a masked array, which the evaluator fills with its fill_value
+    (masked_values sets it to the nodata value, 255, not numpy's 1e20) and
+    returns 255 as the result's nodata. So the endpoint answered the nodata
+    value 255.0 as a value; a NaN or infinite result was answered as NaN or
+    Infinity (not JSON). All are null now, as for a point without a tile.
+    """
+
+    POINT = ('-9218229', '3229269')   # the fixture's value there is 3
+
+    def pixel(self, formula, x=None, y=None):
+        url = reverse('pixel', kwargs={'xcoord': x or self.POINT[0], 'ycoord': y or self.POINT[1]})
+        response = self.client.get(url + '?' + urlencode({'layers': 'a={}'.format(self.rasterlayer.id),
+                                                          'formula': formula}))
+        self.assertEqual(response.status_code, 200, response.content[:200])
+        return strict_json(response)
+
+    def nodata_point(self):
+        """The centre of a pixel of the fixture tile holding the nodata value 255."""
+        rast = self.tile.rast
+        self.assertEqual(rast.bands[0].nodata_value, 255)
+        rows, cols = numpy.nonzero(rast.bands[0].data() == 255)
+        row, col = int(rows[0]), int(cols[0])
+        x = rast.origin[0] + (col + 0.5) * rast.scale[0]
+        y = rast.origin[1] + (row + 0.5) * rast.scale[1]
+        return '{:.4f}'.format(x), '{:.4f}'.format(y)
+
+    def test_values_are_unchanged(self):
+        self.assertEqual(self.pixel('a')['value'], 3.0)
+        self.assertEqual(self.pixel('a*2')['value'], 6.0)
+
+    def test_nodata_input_pixel_is_null(self):
+        x, y = self.nodata_point()
+        self.assertIsNone(self.pixel('a', x, y)['value'])
+        self.assertIsNone(self.pixel('a*2+1', x, y)['value'])
+
+    def test_masked_result_is_null(self):
+        # numpy.ma.log masks the log of a negative number.
+        self.assertIsNone(self.pixel('log(a-1000)')['value'])
+        # numpy.ma.divide masks a division by zero.
+        self.assertIsNone(self.pixel('a/0')['value'])
+
+    def test_nan_and_infinite_results_are_null(self):
+        for formula in ('a+INF-INF', 'a+INF', 'a-INF', 'a*INF'):
+            with self.subTest(formula=formula):
+                self.assertIsNone(self.pixel(formula)['value'])
 
 
 def vrt(bands, source):

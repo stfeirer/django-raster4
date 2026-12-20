@@ -448,10 +448,12 @@ class TimeSeriesTileView(RasterView):
         colormap = self.get_colormap()
         try:
             img, stats = band_data_to_image(data, colormap)
-        except (ArithmeticError, IndexError, KeyError, TypeError, ValueError, RecursionError, ParseBaseException):
+        except (ArithmeticError, IndexError, KeyError, TypeError, ValueError, RecursionError, ParseBaseException) as exc:
             if 'colormap' not in self.request.GET and 'legend' not in self.request.GET:
                 raise  # the default legend or grayscale failed: a server error (500, logged)
-            logger.warning('A requested colormap could not be applied to a time-series tile.', exc_info=True)
+            # No traceback for RecursionError: ~1000 frames (225 KB) per request (review 3 R4-b).
+            logger.warning('A requested colormap could not be applied to a time-series tile: %s: %.200s',
+                           type(exc).__name__, exc, exc_info=not isinstance(exc, RecursionError))
             raise RasterRequestError('The colormap cannot be applied to this tile.') from None
         return self.write_img_to_response(img, stats)
 

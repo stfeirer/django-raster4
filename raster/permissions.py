@@ -111,13 +111,16 @@ def permission_classes(capability):
             name, value))
     classes = []
     for path in value:
-        if not isinstance(path, str):
-            classes.append(path)
-            continue
         try:
-            classes.append(import_string(path))
+            cls = import_string(path) if isinstance(path, str) else path
         except ImportError as exc:
             raise ImproperlyConfigured('{} names {!r}, which cannot be imported: {}'.format(name, path, exc)) from exc
+        # callable, not a class check: DRF's composed permissions
+        # (IsAuthenticated | IsAdminUser) are callable instances. An entry such
+        # as True or an instance was a TypeError on every request (review 3 R4-d).
+        if not callable(cls):
+            raise ImproperlyConfigured('{} names {!r}, which is not a permission class.'.format(name, path))
+        classes.append(cls)
     return classes
 
 

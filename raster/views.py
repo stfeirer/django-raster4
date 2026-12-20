@@ -444,11 +444,20 @@ class AlgebraView(RasterView):
 
         # For pixel value requests, return result as json.
         if self.is_pixel_request:
-            xcoord = float(self.kwargs.get('xcoord'))
-            ycoord = float(self.kwargs.get('ycoord'))
+            xcoord, ycoord = self.pixel_point()
             val = pixel_value_from_point(result, [xcoord, ycoord])
+            # No value is null, as for a point without a tile (review 3
+            # R4-a): the result's nodata (a nodata input pixel, or a result
+            # numpy.ma masked, e.g. log of a negative or a division by zero,
+            # is filled with the input's nodata value) was answered as a
+            # value (255.0 on an 8-bit layer); NaN and infinite results as
+            # NaN / Infinity, which is not JSON.
+            nodata = result.bands[0].nodata_value
+            if val is not None and (not math.isfinite(val) or (nodata is not None and val == nodata)):
+                val = None
             return HttpResponse(
-                json.dumps({'x': xcoord, 'y': ycoord, 'value': val}),
+                json.dumps({'x': xcoord, 'y': ycoord, 'value': None if val is None else float(val)},
+                           allow_nan=False),
                 content_type='application/json',
             )
 
@@ -484,10 +493,13 @@ class AlgebraView(RasterView):
         try:
             img, stats = band_data_to_image(result, colormap)
         except (RasterAlgebraException, ArithmeticError, IndexError, KeyError, TypeError, ValueError,
-                RecursionError, ParseBaseException):
+                RecursionError, ParseBaseException) as exc:
             if 'colormap' not in self.request.GET and 'legend' not in self.request.GET:
                 raise
-            logger.warning('A requested colormap could not be applied to a tile.', exc_info=True)
+            # No traceback for RecursionError: ~1000 frames (225 KB) per request from a
+            # few KB of query string (review 3 R4-b).
+            logger.warning('A requested colormap could not be applied to a tile: %s: %.200s', type(exc).__name__,
+                           exc, exc_info=not isinstance(exc, RecursionError))
             raise RasterRequestError('The colormap cannot be applied to this tile.') from None
 
         # Return rendered image

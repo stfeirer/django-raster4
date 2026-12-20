@@ -32,11 +32,16 @@ unreleased
   django-raster-timeseries. Before, they had no access control. A project
   that mounts ``raster.urls`` must add the settings when it upgrades, or
   every raster url answers 403. System checks: ``raster.W001`` (Warning)
-  lists unset settings, ``raster.E001`` (Error) a setting that is a string or
-  names a class that cannot be imported; both only when the project serves
-  raster's views (``raster.urls`` under any prefix or namespace, or one of
-  its views on its own), so a project that installs ``raster`` without
-  mounting its urls gets neither. The tiles capability lets a client choose
+  lists unset settings, only when the project serves raster's views
+  (``raster.urls`` under any prefix or namespace, or one of its views on its
+  own), so a project that installs ``raster`` without mounting its urls does
+  not get it. ``raster.E001`` (Error) reports, whether or not the urls are
+  mounted, a setting that is a string, names a class that cannot be
+  imported, or holds an entry that is not callable (such as ``True`` or an
+  instance, which were a TypeError on every request); a callable that is not
+  a class (DRF's ``IsAuthenticated | IsAdminUser``) is accepted. The url walk
+  visits each urlconf once (a urlconf that included itself looped forever).
+  The tiles capability lets a client choose
   a colormap that recovers integer pixel values from the PNG: grant it only
   where the data may be seen (``docs/settings.rst``).
 * BEHAVIOUR (parser): a raster whose bands have different data types fails
@@ -86,11 +91,19 @@ unreleased
   500 in the original views; it is now a plain 400 "The colormap cannot be
   applied to this tile." with a WARNING on ``raster.views``, as in the
   time-series tile view. The layer's own legend failing is still an error.
+  The WARNING (in both views) names the exception and its first 200
+  characters; a RecursionError (a deeply nested colormap key) is logged
+  without its traceback, which was about 225 KB per request.
 * Fixed: ``pixel/<x>/<y>`` with a coordinate that is infinite or outside the
   Web Mercator world is a 400 "The point is outside the Web Mercator world."
   (was a 500); a point without a tile, or a layer that does not exist, gives
   ``{"x": .., "y": .., "value": null}`` (was a 500). ``export`` naming a
   layer that does not exist is a 404 (was a 500).
+* Fixed: ``pixel/<x>/<y>`` inside a tile answered the result's nodata value
+  as a value (255.0 on an 8-bit layer) at a nodata input pixel or where the
+  algebra masks the result (log of a negative number, division by zero), and
+  NaN or infinite results as ``NaN``/``Infinity`` (not JSON). All of these
+  are now ``"value": null``, and the response is strict JSON.
 * Fixed (colour endpoint statistics): one layer with a far outlier no longer
   makes every other layer's histogram be pooled as a single bin; the
   widening threshold is taken from the central 98% of the pooled pixel mass.
