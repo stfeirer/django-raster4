@@ -1,0 +1,27 @@
+name: Audit the lowest supported dependency versions
+
+# The dependency floors in pyproject.toml were chosen to have no known
+# advisories (2026-12-19). This job fails when a new advisory is published
+# against any of them, so the floor can be raised. The weekly run catches
+# advisories published while nobody pushes.
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"  # Mondays 06:00 UTC
+  workflow_dispatch:
+
+jobs:
+  audit-floor:
+    name: pip-audit of the floor cell's pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pip-audit
+        run: pip install pip-audit
+      - name: Audit docker/test/requirements/floor.txt
+        run: pip-audit -r docker/test/requirements/floor.txt
