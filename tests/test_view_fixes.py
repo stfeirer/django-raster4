@@ -253,6 +253,76 @@ class PlainBadRequestTests(RasterTestCase):
                 self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
                 self.assertEqual(response.content.decode(), message)
 
+    def test_colormap_the_renderer_refuses(self):
+        # Review 2 N1: a request colormap that parses but that the renderer
+        # cannot apply was a django.security log (RasterAlgebraException from
+        # an expression key) or a 500 (ParseException, ValueError,
+        # IndexError, RecursionError). Now a plain 400, logged as a WARNING on
+        # raster.views (as the time-series tile view does).
+        colormaps = ['{"foo": "#FFFFFF"}', '{"*": "#FFFFFF"}', '{"4": [1, 2]}',
+                     '{"continuous": true, "from": [1, 2]}',
+                     '{"' + '(' * 2000 + 'x' + ')' * 2000 + '": "#FFFFFF"}']
+        urls = [self.tile_url + '?' + urlencode({'colormap': colormap}) for colormap in colormaps]
+        urls.append(self.algebra_tile_url + '?' + urlencode({'layers': 'a={}'.format(self.rasterlayer.id),
+                                                             'formula': 'a', 'colormap': colormaps[0]}))
+        for url in urls:
+            with self.subTest(url=url[:120]):
+                try:
+                    with self.assertNoLogs('django.security', level='ERROR'), \
+                            self.assertLogs('raster.views', level='WARNING') as logs:
+                        response = self.client.get(url)
+                except AssertionError:
+                    raise
+                except Exception as exc:  # the test client re-raises a view's exception (a 500)
+                    self.fail('500: {}: {}'.format(type(exc).__name__, str(exc)[:100]))
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
+                self.assertEqual(response.content.decode(), 'The colormap cannot be applied to this tile.')
+                self.assertIn('A requested colormap could not be applied', logs.output[0])
+
+
+class PixelAndExportInputTests(RasterTestCase):
+    """
+    Round 4 audit of the helpers that receive request data in the original
+    views (not only the renderer): these were 500s.
+    """
+
+    def pixel(self, x, y, layers=None):
+        url = reverse('pixel', kwargs={'xcoord': x, 'ycoord': y})
+        return self.client.get(url + '?' + urlencode({'layers': layers or 'a={}'.format(self.rasterlayer.id),
+                                                      'formula': 'a'}))
+
+    def test_point_outside_the_web_mercator_world_is_400(self):
+        # '9' * 400 is inf as a float (OverflowError), 1e20 m is off the map.
+        for x in ('9' * 400, '1' + '0' * 20, '20037509'):
+            with self.subTest(x=x[:30]):
+                with self.assertNoLogs('django.security', level='ERROR'):
+                    response = self.pixel(x, '1')
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
+                self.assertEqual(response.content.decode(), 'The point is outside the Web Mercator world.')
+
+    def test_point_without_data_is_null(self):
+        # No tile there (KeyError: the empty-image answer needs a format the
+        # pixel url does not have), or no such layer (max_zoom None).
+        for x, y, layers in (('0', '0', None), ('-9218229', '3229269', 'a=987654'),
+                             ('-9218229', '3229269', 'a=' + '9' * 20)):
+            with self.subTest(x=x, layers=layers):
+                response = self.pixel(x, y, layers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'x': float(x), 'y': float(y), 'value': None})
+        # The fixture's point still has its value.
+        self.assertEqual(self.pixel('-9218229', '3229269').json()['value'], 3.0)
+
+    def test_export_of_a_layer_that_does_not_exist_is_404(self):
+        # min() of an empty list (no bbox), or RasterLayer.DoesNotExist in
+        # README.txt (with a bbox): 500s.
+        for params in ({}, {'zoom': 3}, {'bbox': '-82.9,27.7,-82.6,28.0', 'zoom': 3}):
+            with self.subTest(**params):
+                response = self.client.get(reverse('export') + '?' + urlencode(dict(
+                    {'layers': 'a={},b=987654'.format(self.rasterlayer.id), 'formula': 'a'}, **params)))
+                self.assertEqual(response.status_code, 404)
+
 
 def vrt(bands, source):
     """

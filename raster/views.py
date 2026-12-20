@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -11,6 +12,7 @@ from urllib.parse import urlencode
 
 import numpy
 from PIL import Image
+from pyparsing import ParseBaseException
 
 from django.conf import settings
 from django.contrib.gis.gdal import GDALRaster
@@ -28,14 +30,16 @@ from raster.const import (
     EXPORT_MAX_PIXELS, EXPORT_README_HIDDEN_PARAMS, IMG_ENHANCEMENTS, IMG_FORMATS, MAX_EXPORT_NAME_LENGTH,
     README_TEMPLATE
 )
-from raster.exceptions import RasterException, RasterRequestError
+from raster.exceptions import RasterAlgebraException, RasterException, RasterRequestError
 from raster.models import Legend, RasterLayer, RasterLayerBandMetadata, RasterLayerMetadata
 from raster.permissions import RasterPermissionMixin
 from raster.shortcuts import get_session_colormap
-from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESIZE
+from raster.tiles.const import WEB_MERCATOR_SRID, WEB_MERCATOR_TILESHIFT, WEB_MERCATOR_TILESIZE
 from raster.tiles.lookup import MAX_LOOKUP_ZOOM, get_raster_tile
 from raster.tiles.utils import tile_bounds, tile_index_range, tile_scale
 from raster.utils import band_data_to_image, colormap_to_rgba, pixel_value_from_point
+
+logger = logging.getLogger(__name__)
 
 # Primary keys are positive bigints (BigAutoField); a larger number in a url
 # matches no row.
@@ -278,6 +282,9 @@ class RasterView(RasterPermissionMixin, View):
         """
         if self.is_pixel_request:
             tilez = self.max_zoom
+            if tilez is None:
+                # No metadata for the layers (e.g. no such layer): no tile.
+                return None
             # Derive the tile index from the input coordinates.
             xcoord = float(self.kwargs.get('xcoord'))
             ycoord = float(self.kwargs.get('ycoord'))
@@ -366,9 +373,22 @@ class AlgebraView(RasterView):
         else:
             return self.request.GET.get('formula', None)
 
+    def pixel_point(self):
+        """
+        The pixel url's point; RasterRequestError (400) when it is not a
+        finite point of the Web Mercator world (an infinite coordinate was an
+        OverflowError, a 500).
+        """
+        xcoord, ycoord = float(self.kwargs.get('xcoord')), float(self.kwargs.get('ycoord'))
+        if not all(math.isfinite(value) and abs(value) <= WEB_MERCATOR_TILESHIFT for value in (xcoord, ycoord)):
+            raise RasterRequestError('The point is outside the Web Mercator world.')
+        return xcoord, ycoord
+
     def get(self, request, *args, **kwargs):
         # Get layer ids
         ids = self.get_ids()
+        if self.is_pixel_request:
+            point = self.pixel_point()
 
         # Prepare unique list of layer ids to be efficient if the same layer
         # is used multiple times (for band access for instance).
@@ -380,6 +400,12 @@ class AlgebraView(RasterView):
             tile = self.get_tile(layerid)
             if tile:
                 tiles[layerid] = tile
+            elif self.is_pixel_request:
+                # No tile at the point (or no such layer): no value. The
+                # empty image below needs a format the pixel url does not
+                # have (KeyError, a 500).
+                return HttpResponse(json.dumps({'x': point[0], 'y': point[1], 'value': None}),
+                                    content_type='application/json')
             else:
                 # Create empty image if any layer misses the required tile
                 img = Image.new("RGBA", (WEB_MERCATOR_TILESIZE, WEB_MERCATOR_TILESIZE), (0, 0, 0, 0))
@@ -449,8 +475,20 @@ class AlgebraView(RasterView):
         # Get colormap.
         colormap = self.get_colormap()
 
-        # Render tile using the legend data
-        img, stats = band_data_to_image(result, colormap)
+        # Render tile using the legend data. A colormap or legend the request
+        # chose that the renderer cannot apply (an expression key that does
+        # not parse or evaluates to nothing usable, a colour of the wrong
+        # length, ...) is the client's: a plain 400 and a WARNING (review 2
+        # N1; it was a django.security log or a 500). The layer's own legend
+        # or the grayscale failing is not: it is raised.
+        try:
+            img, stats = band_data_to_image(result, colormap)
+        except (RasterAlgebraException, ArithmeticError, IndexError, KeyError, TypeError, ValueError,
+                RecursionError, ParseBaseException):
+            if 'colormap' not in self.request.GET and 'legend' not in self.request.GET:
+                raise
+            logger.warning('A requested colormap could not be applied to a tile.', exc_info=True)
+            raise RasterRequestError('The colormap cannot be applied to this tile.') from None
 
         # Return rendered image
         return self.write_img_to_response(img, stats)
@@ -760,6 +798,10 @@ class ExportView(AlgebraView):
         formula = request.GET.get('formula')
         # Get id list from request
         ids = self.get_ids()
+        # Every layer must exist: the tile range (min() of no ranges) and
+        # README.txt (RasterLayer.objects.get) failed with a 500 otherwise.
+        if RasterLayer.objects.filter(id__in=set(ids.values())).count() != len(set(ids.values())):
+            raise Http404('No layer with this id.')
         # Compute tile index range
         zoom, xmin, ymin, xmax, ymax = self.get_tile_range()
         # Check maximum size of target raster in pixels

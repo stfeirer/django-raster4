@@ -102,9 +102,12 @@ refuses every request with ``403 {"detail": "Authentication credentials
 were not provided."}`` (JSON, on every view: django-nginx's body), and a
 WARNING is logged once per process naming the setting. This is the
 default: nothing is served until the project decides who may see it. The
-system check ``raster.W001`` lists the unset settings; a project that
-installs ``raster`` without mounting ``raster.urls`` can silence it with
-``SILENCED_SYSTEM_CHECKS = ['raster.W001']``.
+system check ``raster.W001`` (a Warning) lists the unset settings, and
+``raster.E001`` (an Error) a setting that is a string or names a class that
+cannot be imported. Both are reported only when the project serves one of
+raster's views (``raster.urls`` under any prefix or namespace, or one of its
+views mounted on its own): a project that installs ``raster`` without
+mounting its urls gets neither.
 
 ==========================================  =============================================================
 Setting                                     Views
@@ -136,6 +139,17 @@ request until the setting is fixed.
     RASTER_JSON_DATA_PERMISSION_CLASSES = ['raster.permissions.IsAuthenticated']
     RASTER_DISCOVERY_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
     RASTER_LEGEND_PERMISSION_CLASSES = ['raster.permissions.AllowAny']
+
+What the tiles capability gives away: a client allowed to fetch PNG tiles
+chooses the ``colormap`` and its ``range``. A continuous colormap from black
+to white over ``"range": [-0.5, 254.5]`` (or a discrete colormap with one
+colour per value) draws each integer pixel value as its own colour, so the
+PNG carries the values exactly (checked: 13,207 of 13,207 pixels of an
+8-bit layer recovered from the red channel); other ranges recover other
+value windows. ``RASTER_TILE_PERMISSION_CLASSES`` therefore grants read
+access to the data values themselves, not only to pictures of them: grant it
+only where the data itself may be seen. Refusing request colormaps would be
+the only way to prevent this, and the package does not do that.
 
 Parse subclasses on save
 ------------------------

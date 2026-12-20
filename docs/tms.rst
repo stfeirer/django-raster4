@@ -186,8 +186,11 @@ The colormap value is the URIEncoded version of the json stringified colormap ob
 A ``colormap`` that is not a JSON object, or whose colours or ``range`` cannot
 be read, and an ``enhance_*`` factor that is not a finite number, are answered
 with 400, a ``text/plain`` response holding the message (for example "The
-colormap parameter is not valid JSON."). A ``legend`` id or title that matches no legend is
-answered with 404.
+colormap parameter is not valid JSON."). A ``colormap`` or ``legend`` from the
+request that parses but cannot be applied to the tile (an expression key that
+does not evaluate, a colour of the wrong length) is a 400 "The colormap cannot
+be applied to this tile.", logged as a WARNING on ``raster.views``. A
+``legend`` id or title that matches no legend is answered with 404.
 
 Image formats
 -------------

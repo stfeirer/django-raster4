@@ -31,8 +31,14 @@ unreleased
   capability public; an empty list refuses). Same design as
   django-raster-timeseries. Before, they had no access control. A project
   that mounts ``raster.urls`` must add the settings when it upgrades, or
-  every raster url answers 403. The system check ``raster.W001`` lists unset
-  settings (a project that does not mount ``raster.urls`` can silence it).
+  every raster url answers 403. System checks: ``raster.W001`` (Warning)
+  lists unset settings, ``raster.E001`` (Error) a setting that is a string or
+  names a class that cannot be imported; both only when the project serves
+  raster's views (``raster.urls`` under any prefix or namespace, or one of
+  its views on its own), so a project that installs ``raster`` without
+  mounting its urls gets neither. The tiles capability lets a client choose
+  a colormap that recovers integer pixel values from the PNG: grant it only
+  where the data may be seen (``docs/settings.rst``).
 * BEHAVIOUR (parser): a raster whose bands have different data types fails
   to parse with "The raster has bands of mixed data types ..." (status
   FAILED). Before, every band was stored in band 1's type, so a Float32
@@ -74,6 +80,22 @@ unreleased
   mails to ADMINS, query string and any api_key included). Parser and
   ingest errors still raise ``RasterException``; ``raster.utils.hex_to_rgba``
   too (the views turn it into a 400 for a ``colormap`` parameter).
+* Fixed: a ``colormap`` or ``legend`` from the request that the renderer
+  cannot apply (an expression key that does not parse or evaluate, a colour
+  of the wrong length, nesting too deep) was a ``django.security`` log or a
+  500 in the original views; it is now a plain 400 "The colormap cannot be
+  applied to this tile." with a WARNING on ``raster.views``, as in the
+  time-series tile view. The layer's own legend failing is still an error.
+* Fixed: ``pixel/<x>/<y>`` with a coordinate that is infinite or outside the
+  Web Mercator world is a 400 "The point is outside the Web Mercator world."
+  (was a 500); a point without a tile, or a layer that does not exist, gives
+  ``{"x": .., "y": .., "value": null}`` (was a 500). ``export`` naming a
+  layer that does not exist is a 404 (was a 500).
+* Fixed (colour endpoint statistics): one layer with a far outlier no longer
+  makes every other layer's histogram be pooled as a single bin; the
+  widening threshold is taken from the central 98% of the pooled pixel mass.
+  A layer with unflagged extreme values still distorts ``stats=series``;
+  set its nodata value.
 * Band histograms are now binned over the band's actual min/max instead of
   being snapped outward to whole numbers. Bands whose values sit inside a
   single integer interval -- fractions, ratios, indices, probabilities --

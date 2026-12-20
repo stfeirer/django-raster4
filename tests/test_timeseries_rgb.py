@@ -895,6 +895,18 @@ class BandDistributionTests(SimpleTestCase):
         # The point mass still holds half the pixels, at (about) 1e-12.
         self.assertAlmostEqual(dist.quantile(0.25), 1e-12, delta=1e-9)
 
+    def test_one_far_outlier_layer_does_not_widen_the_others(self):
+        # Review 2 N2: the widening threshold was 1e-9 of the full pooled
+        # range, so one layer reaching -1e30 (an unflagged fill value, 0.015%
+        # of the mass) widened every other layer to +-5e20. It is now 1e-9 of
+        # the range of the central 98% of the mass.
+        normal = [(numpy.linspace(0.0, 1.0, 101), [655] * 100, 1.0) for _ in range(10)]
+        outlier = (numpy.linspace(-1e30, 1.0, 101), [1] + [0] * 98 + [100], 1.0)
+        dist = BandDistribution.from_histograms(normal + [outlier])
+        self.assertAlmostEqual(dist.quantile(0.02), 0.01985, delta=1e-3)
+        self.assertAlmostEqual(dist.quantile(0.98), 0.98, delta=1e-3)
+        numpy.testing.assert_allclose(dist.cdf(numpy.array([0.5])), [0.5], atol=1e-3)
+
     def test_quantile_is_monotonic_next_to_0_and_1(self):
         # Review 1 F6: within 1e-12 of 0 or 1 the quantile could step back
         # (clip=0,1e-10 gave lo > hi). One pixel against 1e13 pixels.

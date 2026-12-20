@@ -10,7 +10,7 @@ capability is reported by a system check.
 import json
 
 from django.contrib.auth import get_user_model
-from django.core.checks import run_checks
+from django.core.checks import ERROR, run_checks
 from django.core.exceptions import ImproperlyConfigured
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
@@ -182,6 +182,36 @@ class SystemCheckTests(SimpleTestCase):
     def test_nothing_reported_when_all_are_set(self):
         with self.settings(**ALL_ALLOWED):
             self.assertEqual(self.warnings(), [])
+
+    def raster_ids(self):
+        return sorted(message.id for message in run_checks() if message.id.startswith('raster.'))
+
+    def test_bad_settings_are_errors(self):
+        # Review 2 N3: a string instead of a list, or a class that cannot be
+        # imported, raised ImproperlyConfigured only on requests; W001 did
+        # not see it. Now raster.E001 (an Error) names the setting.
+        for value in ('raster.permissions.AllowAny', ['no.such.Class'], ['raster.permissions.NoSuchClass']):
+            with self.subTest(value=value), self.settings(**dict(ALL_ALLOWED, RASTER_TILE_PERMISSION_CLASSES=value)):
+                errors = [message for message in run_checks() if message.id == 'raster.E001']
+                self.assertEqual(self.raster_ids(), ['raster.E001'])
+                self.assertEqual(errors[0].level, ERROR)
+                self.assertIn('RASTER_TILE_PERMISSION_CLASSES', errors[0].msg)
+
+    def test_quiet_when_raster_urls_are_not_mounted(self):
+        # User decision (review 2 N4): a project that installs raster but
+        # does not mount its urls (django-nginx) gets neither W001 nor E001.
+        from tests.testproj import urlconfs
+        unset_and_bad = dict(UNSET, RASTER_TILE_PERMISSION_CLASSES='raster.permissions.AllowAny')
+        cases = [
+            ('raster.urls as ROOT_URLCONF', 'raster.urls', ['raster.E001', 'raster.W001']),
+            ('not mounted', urlconfs.not_mounted, []),
+            ('under a namespace', urlconfs.namespaced, ['raster.E001', 'raster.W001']),
+            ('nested includes', urlconfs.nested, ['raster.E001', 'raster.W001']),
+            ('one raster view on its own', urlconfs.view_only, ['raster.E001', 'raster.W001']),
+        ]
+        for name, urlconf, expected in cases:
+            with self.subTest(name), self.settings(ROOT_URLCONF=urlconf, **unset_and_bad):
+                self.assertEqual(self.raster_ids(), expected)
 
 
 class ViewRecorder:

@@ -441,8 +441,16 @@ std, so it is also logged as a WARNING on ``raster.timeseries_views``.
 
 A histogram narrower than 1e-9 of the pooled value range (a near-constant
 band) is pooled as one bin of that width around its centre, which keeps the
-sum numerically stable; percentiles within 1e-12 of 0 or 1 are taken as 0
-or 1.
+sum numerically stable. The range used here is that of the central 98% of
+the pooled pixel mass (from the 1% to the 99% weighted quantile of the
+layers' lowest and highest values), so one layer with a far outlier does not
+set it. Percentiles within 1e-12 of 0 or 1 are taken as 0 or 1.
+
+A layer with unflagged extreme values (a fill value such as -1e30 or 65535
+that is not its nodata value) breaks ``stats=series`` for every stretch: it
+widens the min/max of the whole series, pulls its mean and std, and stretches
+its histogram, so every date of the ``datavar`` is drawn with the wrong
+limits. Set the nodata value of such layers before they are parsed.
 
 Pixels where any of the three bands is nodata (or NaN or infinite, after
 the layers of the date are averaged) are transparent in PNG and black in

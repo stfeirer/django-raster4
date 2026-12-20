@@ -56,6 +56,9 @@ class BandDistribution:
         at each, and the CDF at an edge is the sum of density * gap so far.
 
         A histogram narrower than ``NARROWEST`` (1e-9) of the pooled range
+        (the range of the central 98% of the pooled pixel mass: from the 1%
+        to the 99% weighted quantile of the layers' low and high edges, so
+        one layer with a far outlier does not set it, review 2 N2)
         is first made one bin of that width around its centre. The parser
         stores a near-constant band as bins as narrow as 2e-18; their
         density next to a wide histogram's is so large that adding and
@@ -75,11 +78,15 @@ class BandDistribution:
             valid.append((edges, counts, weight))
         if not valid:
             return None
-        low = min(edges[0] for edges, _, _ in valid)
-        high = max(edges[-1] for edges, _, _ in valid)
+        # The pooled range without the outer 1% of the pixel mass on each
+        # side: one layer with a far outlier (an unflagged fill value) must
+        # not widen every other layer to 1e-9 of its range (review 2 N2).
+        masses = numpy.array([weight * counts.sum() for _, counts, weight in valid])
+        low = _weighted_quantile(numpy.array([edges[0] for edges, _, _ in valid]), masses, 0.01)
+        high = _weighted_quantile(numpy.array([edges[-1] for edges, _, _ in valid]), masses, 0.99)
         with numpy.errstate(over='ignore'):
             span = high - low
-        narrowest = cls.NARROWEST * span if math.isfinite(span) else 0.0
+        narrowest = cls.NARROWEST * span if math.isfinite(span) and span > 0 else 0.0
 
         positions, steps = [], []
         for edges, counts, weight in valid:
@@ -138,6 +145,13 @@ class BandDistribution:
     def cdf(self, values):
         """F(values): 0 below the lowest edge, 1 above the highest, NaN for NaN."""
         return numpy.interp(values, self.xs, self.fs, left=0.0, right=1.0)
+
+
+def _weighted_quantile(values, masses, q):
+    """The smallest of ``values`` at which the share of ``masses`` at or below it reaches q."""
+    order = numpy.argsort(values, kind='stable')
+    shares = numpy.cumsum(masses[order]) / masses.sum()
+    return float(values[order][min(int(numpy.searchsorted(shares, q)), len(values) - 1)])
 
 
 def linear_stretch(values, low, high):
