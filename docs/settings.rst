@@ -42,6 +42,29 @@ by using the setting below. Defaults to 500 tiles.
 
     RASTER_BATCH_STEP_SIZE = 500
 
+Tile size
+---------
+The width and height in pixels of the stored tiles. The parser cuts layers
+into tiles of this size, and the tile lookup, the tile scale and the
+time-series views read the same setting, so change it only before layers are
+parsed: a layer parsed with another size is resampled to the current one when
+the time-series tile view serves it (see :doc:`timeseries`). Defaults to 256.
+The companion package django-raster-timeseries never reads this setting and
+assumes 256 x 256 tiles, so leave it at 256 in a project that uses it.
+::
+
+    RASTER_TILESIZE = 256
+
+Export size limit
+-----------------
+The most pixels the ``export`` endpoint (``ExportView``, an algebra result
+for a tile range) will build. A request whose tile range covers more is
+refused with 400 ("Export raster too large."). The check counts 256 x 256
+pixels per tile. Defaults to 100,000,000 (10,000 x 10,000).
+::
+
+    RASTER_EXPORT_MAX_PIXELS = 100000000
+
 Time-series model
 -----------------
 The ``RasterLayer`` subclass the ``raster.timeseries`` helpers use, as
@@ -87,7 +110,7 @@ A ``datavar`` ending in this suffix is a forecast: the time-series tile and
 point endpoints require ``fc_day`` for it and refuse ``fc_day`` for any
 other ``datavar``, as django-nginx does. None or ``''`` turns the rule off.
 Defaults to ``'fc'``. (django-raster-timeseries reads the same setting for
-its filename convention, with default None.)
+its filename convention, and its default is also ``'fc'``.)
 ::
 
     RASTER_TIMESERIES_FORECAST_SUFFIX = 'fc'
