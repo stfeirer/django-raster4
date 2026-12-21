@@ -75,7 +75,7 @@ DEFAULT_MAX_POINT_BANDS = 16
 FORECAST_SUFFIX_SETTING = 'RASTER_TIMESERIES_FORECAST_SUFFIX'
 # django-nginx's FORECAST_SUFFIX (RasterApp/forecast.py). The
 # django-raster-timeseries package reads the same setting name for its
-# filename convention, but defaults it to None there.
+# filename convention, with the same default 'fc'.
 DEFAULT_FORECAST_SUFFIX = 'fc'
 
 STATISTICS = ('mean', 'median', 'min', 'max', 'sum', 'std', 'var')
