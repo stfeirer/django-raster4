@@ -2,7 +2,7 @@
 Installation
 ============
 This fork of django-raster (package name ``django-raster4``, version
-``0.1.0.dev0``) requires Python 3.11 or newer and ``Django >= 5.2.20, < 6.2``
+``1.0.0``) requires Python 3.11 or newer and ``Django >= 5.2.20, < 6.2``
 (5.2 LTS, 6.0 and 6.1 are tested), configured with a `PostGIS`__ backend
 (including the ``postgis_raster`` extension) and the `GDAL`__ library. The
 other requirements are numpy 1.24, Pillow 13.0, pyparsing 3.0.9 and

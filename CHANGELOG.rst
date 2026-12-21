@@ -1,8 +1,8 @@
 django-raster change log
 ========================
 
-unreleased
-----------
+1.0.0 (not yet released)
+------------------------
 * NEW: ``timeseries/rgb/<datavar>/<z>/<x>/<y>.<png|jpg|tif>``, three bands of
   a multi-band series on one date as a colour image: ``bands=R,G,B``
   (1-based), ``stretch`` (``linear``, ``percentile`` (default), ``stddev``,

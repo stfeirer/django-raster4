@@ -39,7 +39,7 @@ Requirements
 * numpy 1.24 or newer, Pillow 13.0 or newer, pyparsing 3.0.9 or newer,
   django-colorful 1.3 or newer (installed by pip)
 
-The version is ``0.1.0.dev0`` (``pyproject.toml``).
+The version is ``1.0.0`` (``pyproject.toml``); 1.0.0 is a major version because of the breaking changes listed in ``CHANGELOG.rst``.
 
 Installation
 ------------
